@@ -195,6 +195,13 @@ impl NegacyclicFft {
         let m = self.m;
         let isign = if forward { 1.0 } else { -1.0 };
         for st in &self.r4 {
+            // h=1 is twiddle-free (all ω^0): a dedicated kernel does the whole pass with
+            // pure vertical SIMD (stride-4 deinterleaved loads), instead of per-block
+            // scalar fallback in the generic butterfly.
+            if st.h == 1 {
+                simd::butterfly4_h1(re, im, m, isign);
+                continue;
+            }
             let (wa_im, w0_im) = if forward {
                 (&st.wa_im_f, &st.w0_im_f)
             } else {
@@ -731,6 +738,76 @@ mod simd {
             let red = |v: f64| (v - (v * invs).round() * two64s).round() as i64 as u64;
             out[2 * j] = red(cr);
             out[2 * j + 1] = red(ci);
+        }
+    }
+
+    /// The h=1 radix-4 stage over the whole array: every block is one quad `(a,b,c,d)` at
+    /// consecutive indices with **unit twiddles**, so the butterfly is add/sub only:
+    /// `a'=a+b, b'=a−b, c'=c+d, d'=c−d; out = [a'+c', b'∓i·d', a'−c', b'±i·d']`.
+    /// NEON processes two blocks per iteration via stride-4 deinterleaved load/store
+    /// (`vld4q_f64`), all vertical ops; scalar otherwise.
+    #[inline]
+    pub fn butterfly4_h1(re: &mut [f64], im: &mut [f64], m: usize, isign: f64) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if m >= 8 {
+                unsafe { neon4_h1(re, im, m, isign) };
+                return;
+            }
+        }
+        #[allow(unreachable_code)]
+        {
+            let mut base = 0;
+            while base < m {
+                quad_scalar(re, im, base, 1, 1.0, 0.0, 1.0, 0.0, isign);
+                base += 4;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn neon4_h1(re: &mut [f64], im: &mut [f64], m: usize, isign: f64) {
+        use std::arch::aarch64::*;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let sign = vdupq_n_f64(isign);
+        let nsign = vdupq_n_f64(-isign);
+        let mut base = 0;
+        while base + 8 <= m {
+            // two quads per iteration: lanes are (block0, block1)
+            let r = vld4q_f64(rp.add(base)); // r.0={a0r,a1r} r.1={b0r,b1r} r.2={c..} r.3={d..}
+            let i = vld4q_f64(ip.add(base));
+            let apr = vaddq_f64(r.0, r.1);
+            let api = vaddq_f64(i.0, i.1);
+            let bpr = vsubq_f64(r.0, r.1);
+            let bpi = vsubq_f64(i.0, i.1);
+            let cpr = vaddq_f64(r.2, r.3);
+            let cpi = vaddq_f64(i.2, i.3);
+            let dpr = vsubq_f64(r.2, r.3);
+            let dpi = vsubq_f64(i.2, i.3);
+            // f = (∓i)·d' = (isign·d'.im, −isign·d'.re)
+            let fr = vmulq_f64(sign, dpi);
+            let fi = vmulq_f64(nsign, dpr);
+            let out_r = float64x2x4_t(
+                vaddq_f64(apr, cpr),
+                vaddq_f64(bpr, fr),
+                vsubq_f64(apr, cpr),
+                vsubq_f64(bpr, fr),
+            );
+            let out_i = float64x2x4_t(
+                vaddq_f64(api, cpi),
+                vaddq_f64(bpi, fi),
+                vsubq_f64(api, cpi),
+                vsubq_f64(bpi, fi),
+            );
+            vst4q_f64(rp.add(base), out_r);
+            vst4q_f64(ip.add(base), out_i);
+            base += 8;
+        }
+        while base < m {
+            quad_scalar(re, im, base, 1, 1.0, 0.0, 1.0, 0.0, isign);
+            base += 4;
         }
     }
 
