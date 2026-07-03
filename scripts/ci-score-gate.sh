@@ -21,7 +21,7 @@ fi
 if [[ -z "${best:-}" ]]; then
   best="$(bash scripts/ci-best-score.sh "$baseline_file")"
 fi
-echo "Current record SCORE: $best ns (lower is better)"
+echo "Current record SCORE: $best gas (lower is better)"
 
 if ! bash scripts/evaluate.sh --no-guard 2>&1 | tee /tmp/bootstrap_eval.out; then
   echo "::error::evaluate.sh failed — candidate is INVALID"
@@ -34,7 +34,7 @@ if [[ -z "$score" ]]; then
   exit 1
 fi
 
-echo "Candidate SCORE: $score ns"
+echo "Candidate SCORE: $score gas"
 
 if (( score >= best )); then
   echo "::error::SCORE $score does not beat the current record $best (lower is better)"
