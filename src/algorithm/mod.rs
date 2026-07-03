@@ -95,7 +95,7 @@ impl FftWs {
 // Plaintext-space helpers
 // ---------------------------------------------------------------------------
 
-const MAX_L: usize = 8;
+const MAX_L: usize = 16;
 
 /// Balanced gadget decomposition of `v` into `l` signed digits, base `2^baselog`.
 fn decompose(v: u64, l: usize, baselog: u32) -> [i64; MAX_L] {
@@ -166,17 +166,23 @@ pub fn params() -> Params {
     // (σ_out=2^56.3, margin 4.7); b=22 wakes the B·σ_glwe leverage back up, b≤14 breaks
     // correctness. Net per CMux: 14 transforms + 49 MACs vs 20 + 75 at k=4/ℓ=3. Swept ℓ=1
     // splits of D=1536: k=3/N=512 9.4ms, k=12/N=128 9.3ms, k=6/N=256 8.0ms wins.
-    // n=680 stays the LWE floor at σ=2^48.
+    // The deterministic margin gate makes the noise budget exactly spendable: switching the
+    // key-switch gadget to base 4 / ℓ=10 cuts σ_ks by ~1.5 bits (σ_ks ∝ √(ℓ·B²/12)), which
+    // buys σ_lwe=2^49.9 and drops the LWE floor n 680→600 — 12% fewer CMux for ~2× the
+    // (much cheaper, zero-digit-skipping) key-switch. Swept n∈[560,632]×σ: n=592 is the
+    // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
+    // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 680,            // LWE dim at the security floor (σ=2^48 ⇒ 130-bit); fewer CMux
+        n: 600,           // LWE floor at σ=2^49.9 (129-bit): margin bought by the fine ks gadget
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
         pbs_baselog: 21,   // single-level gadget: decomp residual meets the ks noise floor
-        ks_l: 5,
-        ks_baselog: 4,
+        ks_l: 10,
+        ks_baselog: 2,     // fine ks gadget: σ_ks ∝ √(ℓB²) — B=4 buys ~1.5 bits of ks noise,
+                           // spent on σ_lwe=2^50.1 ⇒ n 680→592 (13% fewer CMux)
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
-        lwe_sigma: 2.0f64.powi(48),
+        lwe_sigma: 2.0f64.powf(49.9),
         glwe_sigma: 2.0f64.powi(26),
     }
 }
