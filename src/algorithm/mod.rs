@@ -24,7 +24,7 @@ pub mod fft; // pub so out-of-crate gas profiling can meter individual kernels
 pub(crate) mod fft_gen; // generated fully-unrolled M=128 kernels (see fftgen.py)
 
 use crate::harness::{Lut, Lwe, Params, Rng, SecretKey};
-use fft::{fma, fma_rows, Fourier, NegacyclicFft};
+use fft::{fma, NegacyclicFft};
 
 // ---------------------------------------------------------------------------
 // Internal ciphertext types
@@ -61,11 +61,11 @@ impl Glwe {
     }
 }
 
-/// A GGSW row in the Fourier domain (a GLWE: `k+1` spectra).
-type GgswRow = Vec<Fourier>;
-/// GGSW ciphertext in the Fourier domain: `(k+1)·ℓ` rows.
+/// GGSW ciphertext in the Fourier domain, **flattened**: `(k+1)·ℓ` rows × `(k+1)`
+/// spectra × `2M` f64, row-major `[(i·ℓ+j)][oc][t]` — one contiguous buffer so the
+/// generated MAC kernel addresses every spectrum with literal offsets.
 struct GgswFourier {
-    rows: Vec<GgswRow>,
+    rows: Vec<f64>,
 }
 
 /// Reusable scratch buffers for the blind-rotation hot loop (no allocation per CMux). Spectra
@@ -73,7 +73,7 @@ struct GgswFourier {
 struct FftWs {
     digits: Vec<Vec<i64>>, // pbs_l × N
     spec: Vec<f64>,        // 2·(N/2)
-    acc: Vec<Vec<f64>>,    // (k+1) × 2·(N/2)
+    acc: Vec<f64>,         // flattened (k+1) × 2·(N/2)
     offset: u64,           // branchless-decomposition rounding bias
 }
 
@@ -87,7 +87,7 @@ impl FftWs {
         FftWs {
             digits: vec![vec![0i64; p.poly]; p.pbs_l],
             spec: vec![0.0; 2 * m],
-            acc: vec![vec![0.0; 2 * m]; p.k + 1],
+            acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
         }
     }
@@ -283,14 +283,16 @@ fn ggsw_encrypt_scalar(
     let n = p.poly;
     let kp1 = p.k + 1;
     let zero = vec![0u64; n];
-    let mut rows = Vec::with_capacity(kp1 * p.pbs_l);
+    let m2 = 2 * fft.spectrum_len();
+    let mut rows = Vec::with_capacity(kp1 * p.pbs_l * kp1 * m2);
     for i in 0..kp1 {
         for j in 0..p.pbs_l {
             let mut g = glwe_encrypt(p, fft, glwe_key, &zero, rng);
             let weight = 1u64 << (64 - (j as u32 + 1) * p.pbs_baselog);
             g.comp_mut(i)[0] = g.comp_mut(i)[0].wrapping_add(mu.wrapping_mul(weight));
-            let row: GgswRow = (0..kp1).map(|c| fft.forward_torus(g.comp(c))).collect();
-            rows.push(row);
+            for c in 0..kp1 {
+                rows.extend_from_slice(&fft.forward_torus(g.comp(c)));
+            }
         }
     }
     GgswFourier { rows }
@@ -317,15 +319,41 @@ fn cmux_assign(
     ws: &mut FftWs,
 ) {
     let kp1 = p.k + 1;
-    for spec in ws.acc.iter_mut() {
-        spec.iter_mut().for_each(|x| *x = 0.0);
-    }
     let l = p.pbs_l;
+    let m2 = 2 * fft.spectrum_len();
     let baselog = p.pbs_baselog;
     let base = 1u64 << baselog;
     let mask = base - 1;
     let half = (base >> 1) as i64;
     let offset = ws.offset;
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Generated straight-line MAC for the shipped shape (k+1=7, ℓ=1, M=128); the
+        // i=0 variant overwrites, so the accumulator zeroing pass never runs.
+        if kp1 == 7 && l == 1 && m2 == 256 {
+            let shift = 64 - baselog;
+            for i in 0..7 {
+                decompose_rot_diff(acc.comp(i), r, offset, shift, mask, half, &mut ws.digits[0]);
+                fft.forward_signed_into(&ws.digits[0], &mut ws.spec);
+                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts.
+                unsafe {
+                    let rows = ggsw.rows.as_ptr().add(i * 7 * 256);
+                    if i == 0 {
+                        fft_gen::mac7_first128(ws.spec.as_ptr(), rows, ws.acc.as_mut_ptr());
+                    } else {
+                        fft_gen::mac7_add128(ws.spec.as_ptr(), rows, ws.acc.as_mut_ptr());
+                    }
+                }
+            }
+            for oc in 0..7 {
+                fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.comp_mut(oc));
+            }
+            return;
+        }
+    }
+
+    ws.acc.iter_mut().for_each(|x| *x = 0.0);
     for i in 0..kp1 {
         let comp = acc.comp(i);
         // Branchless gadget decomposition (offset trick) of the rotated difference:
@@ -336,12 +364,18 @@ fn cmux_assign(
         }
         for j in 0..l {
             fft.forward_signed_into(&ws.digits[j], &mut ws.spec);
-            // fused MAC: one pass loading each spectrum element once for all k+1 rows
-            fma_rows(&mut ws.acc, &ws.spec, &ggsw.rows[i * l + j]);
+            let row = (i * l + j) * kp1 * m2;
+            for oc in 0..kp1 {
+                fma(
+                    &mut ws.acc[oc * m2..(oc + 1) * m2],
+                    &ws.spec,
+                    &ggsw.rows[row + oc * m2..row + (oc + 1) * m2],
+                );
+            }
         }
     }
     for oc in 0..kp1 {
-        fft.inverse_add_into(&ws.acc[oc], acc.comp_mut(oc));
+        fft.inverse_add_into(&ws.acc[oc * m2..(oc + 1) * m2], acc.comp_mut(oc));
     }
 }
 
