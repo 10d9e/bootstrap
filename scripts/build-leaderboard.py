@@ -117,6 +117,7 @@ def main() -> int:
                 "iterationNotes": sections.get("iteration notes", ""),
                 "algoChanges": strip_code_fence(sections.get("algorithm changes", "")),
                 "evalSnapshot": strip_code_fence(sections.get("eval snapshot", "")),
+                "wallClock": strip_code_fence(sections.get("wall-clock cross-check", "")),
             }
         )
 

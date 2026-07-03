@@ -300,6 +300,7 @@ function openDialog(e, repo) {
     ${e.approach ? `<section class="d-sec"><h3>Approach</h3><div class="note">${renderNote(e.approach)}</div></section>` : ""}
     ${e.iterationNotes ? `<section class="d-sec"><h3>Iteration notes</h3><div class="note">${renderNote(e.iterationNotes)}</div></section>` : ""}
     ${e.evalSnapshot ? `<section class="d-sec"><h3>Eval snapshot</h3><pre class="snapshot">${escapeHtml(e.evalSnapshot)}</pre></section>` : ""}
+    ${e.wallClock ? `<section class="d-sec"><h3>Wall-clock cross-check (informational)</h3><pre class="snapshot">${escapeHtml(e.wallClock)}</pre></section>` : ""}
     <footer class="dialog-foot">${entryUrl ? `<a href="${entryUrl}" target="_blank" rel="noopener">Full entry on GitHub →</a>` : ""}</footer>`;
 
   const dlg = $("#entryDialog");

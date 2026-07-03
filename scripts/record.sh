@@ -72,6 +72,12 @@ if [[ -z "$score" ]]; then
   exit 1
 fi
 
+# Native wall-clock cross-check (informational; machine-dependent). Recorded next to the
+# gas SCORE so the gas↔wall correlation is tracked publicly per entry.
+echo "== wall-clock cross-check (informational) =="
+wall_out="$(./target/release/bootstrap eval 2>&1 | tail -2)" || wall_out=""
+echo "${wall_out:-(eval unavailable)}"
+
 commit="$(git rev-parse --short HEAD)"
 commit_full="$(git rev-parse HEAD)"
 git_name="$(git config user.name 2>/dev/null || echo unknown)"
@@ -160,6 +166,17 @@ mkdir -p history/entries
   echo '```'
   echo "$eval_out"
   echo '```'
+  if [[ -n "$wall_out" ]]; then
+    echo
+    echo "## Wall-clock cross-check"
+    echo
+    echo "_Informational — native build on the recording runner (machine-dependent); the"
+    echo "SCORE above is deterministic gas._"
+    echo
+    echo '```'
+    echo "$wall_out"
+    echo '```'
+  fi
 } > "$entry_file"
 
 short_note="$(echo "$note" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-80)"
