@@ -273,6 +273,30 @@ def emit_inv():
     print("\n".join(lines))
     print()
 
+def emit_ksmac_x(n, levels):
+    """All `levels` ks rows of one input coordinate in one pass: the accumulator
+    load/store amortizes across the levels; zero digits just multiply by zero."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused key-switch column MAC for n={n}, ℓ={levels}: one accumulator pass")
+    emit(f"/// applies all {levels} rows of one input coordinate — `a[i] -= Σ_l d_l·r_l[i]`.")
+    emit(f"/// Zero digits multiply by zero (no data-dependent branches).")
+    emit(f"/// SAFETY: a has {n} u64; rows has {levels}·{n} contiguous u64; d has {levels}; +simd128.")
+    emit(f"pub unsafe fn ks_mac{n}_x{levels}(a: *mut u64, rows: *const u64, d: &[i64; {levels}]) {{")
+    for l in range(levels):
+        emit(f"    let d{l} = i64x2_splat(d[{l}]);")
+    for o in range(0, n, 2):
+        av = load("a", o)
+        acc = av
+        for l in range(levels):
+            rv = load("rows", l * n + o)
+            t = v(); emit(f"    let {t} = i64x2_sub({acc}, i64x2_mul({rv}, d{l}));")
+            acc = t
+        emit(f"    v128_store(a.add({o}) as *mut v128, {acc});")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac(n):
     _ctr[0] = 0
     lines.clear()
@@ -305,3 +329,4 @@ emit_fwd(mac_rows=7, first=True)
 emit_fwd(mac_rows=7, first=False)
 emit_inv()
 emit_ksmac(600)
+emit_ksmac_x(600, 10)

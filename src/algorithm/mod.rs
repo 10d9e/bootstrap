@@ -489,6 +489,21 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     let mut b = ct.b;
     for (j, aj) in ct.a.iter().enumerate() {
         let digits = decompose(*aj, p.ks_l, p.ks_baselog);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Fused column MAC: all ℓ rows of coordinate j in one accumulator pass.
+            if p.ks_l == 10 && p.n == 600 && a.len() == 600 {
+                for lev in 0..10 {
+                    b = b.wrapping_sub((digits[lev] as u64).wrapping_mul(ksk_b[j * 10 + lev]));
+                }
+                let d10: &[i64; 10] = digits[..10].try_into().unwrap();
+                // SAFETY: shapes checked; rows for coordinate j are contiguous.
+                unsafe {
+                    fft_gen::ks_mac600_x10(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 10 * 600), d10);
+                }
+                continue;
+            }
+        }
         for lev in 0..p.ks_l {
             let d = digits[lev];
             if d == 0 {
