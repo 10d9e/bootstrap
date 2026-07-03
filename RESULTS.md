@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 189121165** (@10d9e, entry 0020)
+**Current record: 186700429** (@10d9e, entry 0021)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -47,3 +47,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0018 | 2026-07-03 | @10d9e | 203631636 | -2289378 (new record) | `5a6f0a6` | [0018](history/entries/0018--10d9e.md) | Fuse the forward FFT into the row MAC (−1.1% gas) fwd_mac7_{first,add}128: the… |
 | 0019 | 2026-07-03 | @10d9e | 196357261 | -7274375 (new record) | `241a80d` | [0019](history/entries/0019--10d9e.md) | Fused key-switch column MAC: all 10 levels in one accumulator pass (−3.6% gas)… |
 | 0020 | 2026-07-03 | @10d9e | 189121165 | -7236096 (new record) | `88ce801` | [0020](history/entries/0020--10d9e.md) | Key-switch gadget ℓ 10→7: fewer levels = less noise past the residual floor (−3.… |
+| 0021 | 2026-07-03 | @10d9e | 186700429 | -2420736 (new record) | `d42b39a` | [0021](history/entries/0021--10d9e.md) | Key-switch ℓ 6: the noise-minimal gadget corner (−1.3% gas) One level further do… |
