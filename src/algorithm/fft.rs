@@ -285,6 +285,19 @@ impl NegacyclicFft {
         simd::untwist_reduce(re, im, &self.untwist_re, &self.untwist_im, out, m);
     }
 
+    /// Like [`inverse_into`](Self::inverse_into) but **accumulates**: `out[j] += round(coeff_j)`
+    /// (wrapping). Lets a CMux add its product straight into the accumulator with no
+    /// intermediate polynomial or separate read-modify-write pass.
+    pub fn inverse_add_into(&self, spec: &[f64], out: &mut [u64]) {
+        let m = self.m;
+        let mut sc = self.scratch.borrow_mut();
+        let Scratch { re, im } = &mut *sc;
+        let (sre, sim) = spec.split_at(m);
+        simd::omega_manip(sre, sim, &self.oih_re, &self.oih_im, &self.bitrev, re, im, m);
+        self.stages(re, im, false);
+        simd::untwist_reduce_add(re, im, &self.untwist_re, &self.untwist_im, out, m);
+    }
+
     /// Inverse of a spectrum back to torus coefficients (allocating; for key generation).
     pub fn inverse_to_torus(&self, spec: Fourier, out: &mut [u64]) {
         self.inverse_into(&spec, out);
@@ -599,6 +612,79 @@ mod simd {
                 out[2 * j] = reduce(cr);
                 out[2 * j + 1] = reduce(ci);
             }
+        }
+    }
+
+    /// [`untwist_reduce`] that **accumulates** into `out` (wrapping add) instead of storing.
+    #[inline]
+    pub fn untwist_reduce_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [u64], m: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe { neon_untwist_reduce_add(re, im, ur, ui, out, m) };
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let two64 = 2.0f64.powi(64);
+            let inv = 2.0f64.powi(-64);
+            let reduce = |v: f64| -> u64 {
+                let r = v - (v * inv).round() * two64;
+                r.round() as i64 as u64
+            };
+            for j in 0..m {
+                let cr = re[j] * ur[j] - im[j] * ui[j];
+                let ci = re[j] * ui[j] + im[j] * ur[j];
+                out[2 * j] = out[2 * j].wrapping_add(reduce(cr));
+                out[2 * j + 1] = out[2 * j + 1].wrapping_add(reduce(ci));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn neon_untwist_reduce_add(
+        re: &[f64],
+        im: &[f64],
+        ur: &[f64],
+        ui: &[f64],
+        out: &mut [u64],
+        m: usize,
+    ) {
+        use std::arch::aarch64::*;
+        let two64 = vdupq_n_f64(2.0f64.powi(64));
+        let inv = vdupq_n_f64(2.0f64.powi(-64));
+        macro_rules! reduce {
+            ($v:expr) => {{
+                let q = vrndnq_f64(vmulq_f64($v, inv));
+                let r = vfmsq_f64($v, q, two64);
+                vreinterpretq_u64_s64(vcvtq_s64_f64(vrndnq_f64(r)))
+            }};
+        }
+        let (rp, ip) = (re.as_ptr(), im.as_ptr());
+        let (urp, uip) = (ur.as_ptr(), ui.as_ptr());
+        let op = out.as_mut_ptr();
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let rv = vld1q_f64(rp.add(o));
+            let iv = vld1q_f64(ip.add(o));
+            let urv = vld1q_f64(urp.add(o));
+            let uiv = vld1q_f64(uip.add(o));
+            let cr = vfmsq_f64(vmulq_f64(rv, urv), iv, uiv);
+            let ci = vfmaq_f64(vmulq_f64(rv, uiv), iv, urv);
+            // interleave the reduced pair, then wrapping-add into the existing accumulator
+            let cur = vld2q_u64(op.add(2 * o));
+            let sum = uint64x2x2_t(vaddq_u64(cur.0, reduce!(cr)), vaddq_u64(cur.1, reduce!(ci)));
+            vst2q_u64(op.add(2 * o), sum);
+        }
+        let two64s = 2.0f64.powi(64);
+        let invs = 2.0f64.powi(-64);
+        for j in chunks * 2..m {
+            let cr = re[j] * ur[j] - im[j] * ui[j];
+            let ci = re[j] * ui[j] + im[j] * ur[j];
+            let red = |v: f64| (v - (v * invs).round() * two64s).round() as i64 as u64;
+            out[2 * j] = out[2 * j].wrapping_add(red(cr));
+            out[2 * j + 1] = out[2 * j + 1].wrapping_add(red(ci));
         }
     }
 
