@@ -183,9 +183,12 @@ pub fn params() -> Params {
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
         pbs_baselog: 21,   // single-level gadget: decomp residual meets the ks noise floor
-        ks_l: 10,
-        ks_baselog: 2,     // fine ks gadget: σ_ks ∝ √(ℓB²) — B=4 buys ~1.5 bits of ks noise,
-                           // spent on σ_lwe=2^50.1 ⇒ n 680→592 (13% fewer CMux)
+        ks_l: 7,
+        ks_baselog: 2,     // B=4 with ℓ=7: the ks noise is DOMINATED by the per-row key noise
+                           // σ_ks = √(kN·ℓ·E[d²])·σ_lwe — every extra level adds row noise,
+                           // while the rounding residual (σ≈2^53 at 14 kept bits) stays ≫ below
+                           // the 2^57 floor. ℓ 10→7 cuts the dominant noise term 0.26 bits AND
+                           // 30% of key-switch gas.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
         lwe_sigma: 2.0f64.powf(49.9),
         glwe_sigma: 2.0f64.powi(26),
@@ -492,14 +495,14 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
         #[cfg(target_arch = "wasm32")]
         {
             // Fused column MAC: all ℓ rows of coordinate j in one accumulator pass.
-            if p.ks_l == 10 && p.n == 600 && a.len() == 600 {
-                for lev in 0..10 {
-                    b = b.wrapping_sub((digits[lev] as u64).wrapping_mul(ksk_b[j * 10 + lev]));
+            if p.ks_l == 7 && p.n == 600 && a.len() == 600 {
+                for lev in 0..7 {
+                    b = b.wrapping_sub((digits[lev] as u64).wrapping_mul(ksk_b[j * 7 + lev]));
                 }
-                let d10: &[i64; 10] = digits[..10].try_into().unwrap();
+                let d7: &[i64; 7] = digits[..7].try_into().unwrap();
                 // SAFETY: shapes checked; rows for coordinate j are contiguous.
                 unsafe {
-                    fft_gen::ks_mac600_x10(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 10 * 600), d10);
+                    fft_gen::ks_mac600_x7(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 7 * 600), d7);
                 }
                 continue;
             }
