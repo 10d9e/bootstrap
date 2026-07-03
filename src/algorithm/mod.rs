@@ -99,26 +99,6 @@ impl FftWs {
 
 const MAX_L: usize = 16;
 
-/// Balanced gadget decomposition of `v` into `l` signed digits, base `2^baselog`.
-fn decompose(v: u64, l: usize, baselog: u32) -> [i64; MAX_L] {
-    let bits = l as u32 * baselog;
-    let shift = 64 - bits;
-    let mut state = (v >> (shift - 1)).wrapping_add(1) >> 1;
-    let mut out = [0i64; MAX_L];
-    let base = 1u64 << baselog;
-    let half = base >> 1;
-    for slot in out.iter_mut().take(l).rev() {
-        let mut digit = state & (base - 1);
-        state >>= baselog;
-        if digit >= half {
-            digit = digit.wrapping_sub(base);
-            state = state.wrapping_add(1);
-        }
-        *slot = digit as i64;
-    }
-    out
-}
-
 /// `X^r * p mod (X^N+1)`, `r in [0, 2N)` (coefficients wrapping past `X^N` are negated).
 fn mul_monomial(p: &[u64], r: usize) -> Vec<u64> {
     let n = p.len();
@@ -132,6 +112,26 @@ fn mul_monomial(p: &[u64], r: usize) -> Vec<u64> {
             v = v.wrapping_neg();
         }
         out[pos] = out[pos].wrapping_add(v);
+    }
+    out
+}
+
+/// Branchless balanced decomposition (offset trick): all `l` digits of `v` without a
+/// carry chain — digit_i = ((v+offset) >> shift_i & mask) − B/2, offset = Σ (B/2)·2^shift_i.
+#[inline]
+fn decompose_branchless(v: u64, l: usize, baselog: u32) -> [i64; MAX_L] {
+    let base = 1u64 << baselog;
+    let mask = base - 1;
+    let half = (base >> 1) as i64;
+    let mut offset = 0u64;
+    for i in 0..l as u32 {
+        offset = offset.wrapping_add((base >> 1) << (64 - (i + 1) * baselog));
+    }
+    let biased = v.wrapping_add(offset);
+    let mut out = [0i64; MAX_L];
+    for (i, slot) in out.iter_mut().take(l).enumerate() {
+        let shift = 64 - (i as u32 + 1) * baselog;
+        *slot = ((biased >> shift & mask) as i64) - half;
     }
     out
 }
@@ -339,7 +339,7 @@ fn cmux_assign(
         if kp1 == 7 && l == 1 && m2 == 256 {
             let shift = 64 - baselog;
             for i in 0..7 {
-                decompose_rot_diff(acc.comp(i), r, offset, shift, mask, half, &mut ws.digits[0]);
+                decompose_rot_diff::<true>(acc.comp(i), r, offset, shift, mask, half, &mut ws.digits[0]);
                 // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts. The
                 // forward FFT is fused with the row MAC — the digit spectrum never
                 // materializes; i=0 overwrites the accumulators (no zeroing pass).
@@ -367,7 +367,7 @@ fn cmux_assign(
         // digit = (((X^r·c)[j] − c[j] + offset) >> shift & mask) − B/2, no temporaries.
         for lev in 0..l {
             let shift = 64 - (lev as u32 + 1) * baselog;
-            decompose_rot_diff(comp, r, offset, shift, mask, half, &mut ws.digits[lev]);
+            decompose_rot_diff::<false>(comp, r, offset, shift, mask, half, &mut ws.digits[lev]);
         }
         for j in 0..l {
             fft.forward_signed_into(&ws.digits[j], &mut ws.spec);
@@ -391,7 +391,7 @@ fn cmux_assign(
 /// straight vectorizable loop over `src`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn decompose_rot_diff(
+fn decompose_rot_diff<const BIASED: bool>(
     src: &[u64],
     r: usize,
     offset: u64,
@@ -403,13 +403,13 @@ fn decompose_rot_diff(
     let n = src.len();
     if r < n {
         // rot[j] = −src[n−r+j] for j<r ; src[j−r] for j≥r
-        decomp_region::<true>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
-        decomp_region::<false>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
+        decomp_region::<true, BIASED>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
+        decomp_region::<false, BIASED>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
     } else {
         let r = r - n;
         // rot[j] = src[n−r'+j] for j<r' ; −src[j−r'] for j≥r'
-        decomp_region::<false>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
-        decomp_region::<true>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
+        decomp_region::<false, BIASED>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
+        decomp_region::<true, BIASED>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
     }
 }
 
@@ -418,7 +418,7 @@ fn decompose_rot_diff(
 /// of the wrapped-around rotation region). Pure elementwise u64 ops — two `i64x2` lanes
 /// per iteration in the scored build, scalar elsewhere.
 #[inline]
-fn decomp_region<const NEG: bool>(
+fn decomp_region<const NEG: bool, const BIASED: bool>(
     rot: &[u64],
     c: &[u64],
     dst: &mut [i64],
@@ -427,6 +427,9 @@ fn decomp_region<const NEG: bool>(
     mask: u64,
     half: i64,
 ) {
+    // BIASED: emit `digit + 1.5·2^52` as int bits (the exponent-alignment constant), so the
+    // fused forward kernel converts with a single f64 subtract per lane.
+    let bias = if BIASED { 0x4338_0000_0000_0000i64 - half } else { -half };
     let len = dst.len();
     #[cfg(target_arch = "wasm32")]
     {
@@ -438,7 +441,7 @@ fn decomp_region<const NEG: bool>(
             let dp = dst.as_mut_ptr();
             let offv = i64x2_splat(offset as i64);
             let maskv = i64x2_splat(mask as i64);
-            let halfv = i64x2_splat(half);
+            let biasv = i64x2_splat(bias);
             let chunks = len / 2;
             for k in 0..chunks {
                 let o = k * 2;
@@ -449,12 +452,12 @@ fn decomp_region<const NEG: bool>(
                 let cv = v128_load(cp.add(o) as *const v128);
                 let t = i64x2_add(i64x2_sub(rv, cv), offv);
                 let t = u64x2_shr(t, shift);
-                let t = i64x2_sub(v128_and(t, maskv), halfv);
+                let t = i64x2_add(v128_and(t, maskv), biasv);
                 v128_store(dp.add(o) as *mut v128, t);
             }
             for i in chunks * 2..len {
                 let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
-                dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
+                dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) + bias;
             }
         }
         return;
@@ -462,7 +465,7 @@ fn decomp_region<const NEG: bool>(
     #[allow(unreachable_code)]
     for i in 0..len {
         let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
-        dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
+        dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) + bias;
     }
 }
 
@@ -473,8 +476,11 @@ fn sample_extract(p: &Params, glwe: &Glwe) -> Lwe {
     for i in 0..p.k {
         let m = &glwe.mask[i];
         a[i * n] = m[0];
-        for j in 1..n {
-            a[i * n + j] = m[n - j].wrapping_neg();
+        // a[i·n + j] = −m[n−j]: negate the reversed tail (vectorizes cleanly; the reversal
+        // is a unit-stride read of m[1..] written backwards)
+        let dst = &mut a[i * n + 1..(i + 1) * n];
+        for (d, src) in dst.iter_mut().rev().zip(&m[1..]) {
+            *d = src.wrapping_neg();
         }
     }
     Lwe {
@@ -488,7 +494,7 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     let mut a = vec![0u64; p.n];
     let mut b = ct.b;
     for (j, aj) in ct.a.iter().enumerate() {
-        let digits = decompose(*aj, p.ks_l, p.ks_baselog);
+        let digits = decompose_branchless(*aj, p.ks_l, p.ks_baselog);
         #[cfg(target_arch = "wasm32")]
         {
             // Fused column MAC: all ℓ rows of coordinate j in one accumulator pass.

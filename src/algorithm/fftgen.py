@@ -147,6 +147,8 @@ def emit_stages(forward):
         store("re", j, add(ar, br)); store("im", j, add(ai, bi))
         store("re", j + half, sub(ar, br)); store("im", j + half, sub(ai, bi))
 
+BIASED_FWD_MAC = True
+
 def emit_fwd(mac_rows=None, first=False):
     """Forward pipeline; mac_rows=None stores the spectrum, else fuses the row MAC."""
     _ctr[0] = 0
@@ -162,13 +164,15 @@ def emit_fwd(mac_rows=None, first=False):
         emit(f"/// materializes — each spectral pair feeds the row MACs in SSA.")
         emit(f"/// `{variant}` {'overwrites' if first else 'accumulates into'} the flattened accumulators.")
         emit(f"/// SAFETY: coeffs 256 i64; rows/accs flattened {mac_rows}×256 f64; +simd128.")
+        emit(f"/// `coeffs` are magic-BIASED digits (digit + 1.5·2^52 as int bits, see decomp).")
         emit(f"pub unsafe fn fwd_mac{mac_rows}_{variant}128(coeffs: &[i64; 256], rows: *const f64, accs: *mut f64) {{")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let re = re_buf.as_mut_ptr();")
     emit("    let im = im_buf.as_mut_ptr();")
     emit("    let coeffs = coeffs.as_ptr();")
-    emit("    let magic_i = i64x2_splat(0x4338_0000_0000_0000);")
+    if mac_rows is None or not BIASED_FWD_MAC:
+        emit("    let magic_i = i64x2_splat(0x4338_0000_0000_0000);")
     emit(f"    let magic_f = f64x2_splat({fl(6755399441055744.0)});")
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
@@ -176,8 +180,13 @@ def emit_fwd(mac_rows=None, first=False):
         v1 = load("coeffs", 2 * j + 2)
         ev = v(); emit(f"    let {ev} = i64x2_shuffle::<0, 2>({v0}, {v1});")
         od = v(); emit(f"    let {od} = i64x2_shuffle::<1, 3>({v0}, {v1});")
-        cr = v(); emit(f"    let {cr} = f64x2_sub(i64x2_add({ev}, magic_i), magic_f);")
-        ci = v(); emit(f"    let {ci} = f64x2_sub(i64x2_add({od}, magic_i), magic_f);")
+        if mac_rows is None or not BIASED_FWD_MAC:
+            ev2, od2 = v(), v()
+            emit(f"    let {ev2} = i64x2_add({ev}, magic_i);")
+            emit(f"    let {od2} = i64x2_add({od}, magic_i);")
+            ev, od = ev2, od2
+        cr = v(); emit(f"    let {cr} = f64x2_sub({ev}, magic_f);")
+        ci = v(); emit(f"    let {ci} = f64x2_sub({od}, magic_f);")
         pr, pi = cmul_const(cr, ci, tw[0], tw[1])
         r0, r1 = rev(j), rev(j + 1)
         emit(f"    *re.add({r0}) = f64x2_extract_lane::<0>({pr});")
