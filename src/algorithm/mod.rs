@@ -152,7 +152,10 @@ pub struct ServerKey {
     params: Params,
     fft: NegacyclicFft,
     bsk: Vec<GgswFourier>,
-    ksk: Vec<Vec<Lwe>>,
+    /// Key-switch key, flattened: row `(j·ℓ_ks + lev)` is `a` at `[row·n .. row·n+n]`
+    /// with body `ksk_b[row]` — contiguous so the hot row-MAC needs no per-row derefs.
+    ksk_a: Vec<u64>,
+    ksk_b: Vec<u64>,
 }
 
 /// The parameter set this submission targets. Must clear the harness's ≥128-bit security
@@ -207,22 +210,24 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         .map(|i| ggsw_encrypt_scalar(&params, &fft, &glwe_key, sk.lwe[i], &mut rng))
         .collect();
 
-    let ksk: Vec<Vec<Lwe>> = (0..glwe_flat.len())
-        .map(|j| {
-            (0..params.ks_l)
-                .map(|lev| {
-                    let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
-                    lwe_encrypt_raw(&params, &sk.lwe, glwe_flat[j].wrapping_mul(weight), &mut rng)
-                })
-                .collect()
-        })
-        .collect();
+    let rows = glwe_flat.len() * params.ks_l;
+    let mut ksk_a = Vec::with_capacity(rows * params.n);
+    let mut ksk_b = Vec::with_capacity(rows);
+    for j in 0..glwe_flat.len() {
+        for lev in 0..params.ks_l {
+            let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
+            let row = lwe_encrypt_raw(&params, &sk.lwe, glwe_flat[j].wrapping_mul(weight), &mut rng);
+            ksk_a.extend_from_slice(&row.a);
+            ksk_b.push(row.b);
+        }
+    }
 
     ServerKey {
         params,
         fft,
         bsk,
-        ksk,
+        ksk_a,
+        ksk_b,
     }
 }
 
@@ -477,7 +482,7 @@ fn sample_extract(p: &Params, glwe: &Glwe) -> Lwe {
 }
 
 /// Key-switch an LWE under the flattened GLWE key (dim `k·N`) back to the input key (dim `n`).
-fn key_switch(p: &Params, ksk: &[Vec<Lwe>], ct: &Lwe) -> Lwe {
+fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     let mut a = vec![0u64; p.n];
     let mut b = ct.b;
     for (j, aj) in ct.a.iter().enumerate() {
@@ -487,9 +492,9 @@ fn key_switch(p: &Params, ksk: &[Vec<Lwe>], ct: &Lwe) -> Lwe {
             if d == 0 {
                 continue; // ≈1/B of digits contribute nothing — skip the whole row
             }
-            let row = &ksk[j][lev];
-            b = b.wrapping_sub((d as u64).wrapping_mul(row.b));
-            ks_row_mac(&mut a, &row.a, d as u64);
+            let row = j * p.ks_l + lev;
+            b = b.wrapping_sub((d as u64).wrapping_mul(ksk_b[row]));
+            ks_row_mac(&mut a, &ksk_a[row * p.n..(row + 1) * p.n], d as u64);
         }
     }
     Lwe { a, b }
@@ -503,6 +508,11 @@ fn key_switch(p: &Params, ksk: &[Vec<Lwe>], ct: &Lwe) -> Lwe {
 fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
     #[cfg(target_arch = "wasm32")]
     {
+        if a.len() == 600 && r.len() == 600 {
+            // SAFETY: lengths checked; straight-line generated kernel for the shipped n.
+            unsafe { fft_gen::ks_mac600(a.as_mut_ptr(), r.as_ptr(), d) };
+            return;
+        }
         // SAFETY: the crate is always built with +simd128.
         unsafe {
             use core::arch::wasm32::*;
@@ -568,5 +578,5 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 3. Sample-extract the constant term, then key-switch back to the input key.
     let extracted = sample_extract(p, &acc);
-    key_switch(p, &sk.ksk, &extracted)
+    key_switch(p, &sk.ksk_a, &sk.ksk_b, &extracted)
 }
