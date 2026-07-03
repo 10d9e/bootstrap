@@ -272,7 +272,9 @@ impl NegacyclicFft {
             if self.m == 128 && coeffs.len() == 256 && spec_out.len() == 256 {
                 // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
                 unsafe {
-                    super::fft_gen::fwd128(coeffs.as_ptr(), re.as_mut_ptr(), im.as_mut_ptr(), spec_out.as_mut_ptr());
+                    let c: &[i64; 256] = &*(coeffs.as_ptr() as *const [i64; 256]);
+                    let sp: &mut [f64; 256] = &mut *(spec_out.as_mut_ptr() as *mut [f64; 256]);
+                    super::fft_gen::fwd128(c, sp);
                 }
                 return;
             }
@@ -314,7 +316,9 @@ impl NegacyclicFft {
             if m == 128 && spec.len() == 256 && out.len() == 256 {
                 // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
                 unsafe {
-                    super::fft_gen::inv_add128(spec.as_ptr(), re.as_mut_ptr(), im.as_mut_ptr(), out.as_mut_ptr());
+                    let sp: &[f64; 256] = &*(spec.as_ptr() as *const [f64; 256]);
+                    let o: &mut [u64; 256] = &mut *(out.as_mut_ptr() as *mut [u64; 256]);
+                    super::fft_gen::inv_add128(sp, o);
                 }
                 return;
             }
