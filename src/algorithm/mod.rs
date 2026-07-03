@@ -157,23 +157,27 @@ pub struct ServerKey {
 /// gate (over the LWE dimension `n` and the GLWE dimension `k·N`, `q = 2^64`, binary keys)
 /// and use the required `message_bits`. Any secure choice is allowed.
 pub fn params() -> Params {
-    // Boolean gate, 128-bit, q=2^64. KEY IDEA: security fixes only the module dimension k·N
-    // (=1024, the floor), but the external product's FFT work ∝ (k+1)/(2k)·log(N/2) DROPS as k
-    // grows / N shrinks, while its pointwise-MAC work ∝ (k+1)²/k GROWS. They balance at an
-    // interior optimum — swept k∈{1,2,4,8}, all k·N=1024: k=4/N=256 wins (k=8 regresses as the
-    // MAC and bsk size, ∝(k+1)², take over). ℓ=3 is the decomposition floor (ℓ=2 caps margin at
-    // 3.1); n=680 is the LWE security floor at σ=2^48 (130-bit). Profile @k=4: FFT ≈5ms, MAC ≈2.4ms.
+    // Boolean gate, 128-bit, q=2^64. KEY IDEA: external-product cost is ∝ ℓ (the gadget
+    // levels): (k+1)ℓ forward FFTs + (k+1)²ℓ MACs per CMux. ℓ shrinks if the bootstrap-key
+    // noise can shrink, and the estimator lets σ_glwe fall fast with dimension: D=1024 floors
+    // at σ=2^38.7, but D=1536 admits σ=2^25.3. Raising k·N 1024→1536 (k=6, N=256) buys 13
+    // halvings of σ_glwe — enough to collapse ℓ 3→1. Empirically the output noise is
+    // decomp-residual dominated (∝2^{77−b}) up to b=21, where it meets the key-switch floor
+    // (σ_out=2^56.3, margin 4.7); b=22 wakes the B·σ_glwe leverage back up, b≤14 breaks
+    // correctness. Net per CMux: 14 transforms + 49 MACs vs 20 + 75 at k=4/ℓ=3. Swept ℓ=1
+    // splits of D=1536: k=3/N=512 9.4ms, k=12/N=128 9.3ms, k=6/N=256 8.0ms wins.
+    // n=680 stays the LWE floor at σ=2^48.
     Params {
         n: 680,            // LWE dim at the security floor (σ=2^48 ⇒ 130-bit); fewer CMux
-        k: 4,
-        poly: 256,         // GLWE dim k·N = 1024 — sweet spot of FFT∝(k+1)/(2k) vs MAC∝(k+1)²
-        pbs_l: 3,
-        pbs_baselog: 7,    // 21-bit precision (min for q=2^64 decomposition error)
+        k: 6,
+        poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
+        pbs_l: 1,
+        pbs_baselog: 21,   // single-level gadget: decomp residual meets the ks noise floor
         ks_l: 5,
         ks_baselog: 4,
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
         lwe_sigma: 2.0f64.powi(48),
-        glwe_sigma: 2.0f64.powi(39),
+        glwe_sigma: 2.0f64.powi(26),
     }
 }
 
