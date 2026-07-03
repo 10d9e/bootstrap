@@ -351,19 +351,15 @@ pub fn fma(acc: &mut [f64], a: &[f64], b: &[f64]) {
 /// called `(k+1)·ℓ` times per CMux with `k+1` rows each, so the spectrum reloads dominate
 /// the separate-call form). Dispatches like [`fma`].
 pub fn fma_rows(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier]) {
-    let m = spec.len() / 2;
     #[cfg(target_arch = "wasm32")]
     {
         // SAFETY: the crate is always built with +simd128 (.cargo/config.toml).
-        unsafe { fma_rows_wasm(accs, spec, rows, m) };
+        unsafe { fma_rows_wasm(accs, spec, rows, spec.len() / 2) };
         return;
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is baseline on aarch64.
-        unsafe { fma_rows_neon(accs, spec, rows, m) };
-        return;
-    }
+    // Native: keep k+1 separate tight fma loops — a fused NEON variant measured a ~20%
+    // WALL-CLOCK regression on M3 (pointer-array indirection defeats the scheduler),
+    // while the fusion only pays under wasm's per-instruction fuel model.
     #[allow(unreachable_code)]
     for (acc, row) in accs.iter_mut().zip(rows) {
         fma(acc, spec, row);
@@ -413,60 +409,6 @@ unsafe fn fma_rows_wasm_n<const NR: usize>(accs: &mut [Vec<f64>], spec: &[f64], 
             acci = f64x2_add(acci, f64x2_mul(xrv, yiv));
             acci = f64x2_add(acci, f64x2_mul(xiv, yrv));
             v128_store(acc.add(m + o) as *mut v128, acci);
-        }
-    }
-    if m % 2 == 1 {
-        let j = m - 1;
-        for r in 0..NR {
-            let (row, acc) = (rp[r], ap[r]);
-            *acc.add(j) += *row.add(j) * *sp.add(j) - *sp.add(m + j) * *row.add(m + j);
-            *acc.add(m + j) += *sp.add(j) * *row.add(m + j) + *sp.add(m + j) * *row.add(j);
-        }
-    }
-}
-
-/// NEON fused multi-row MAC (keeps the native wall-clock cross-check at parity).
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn fma_rows_neon(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
-    match rows.len() {
-        7 => fma_rows_neon_n::<7>(accs, spec, rows, m),
-        5 => fma_rows_neon_n::<5>(accs, spec, rows, m),
-        _ => {
-            for (acc, row) in accs.iter_mut().zip(rows) {
-                fma(acc, spec, row);
-            }
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn fma_rows_neon_n<const NR: usize>(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
-    use std::arch::aarch64::*;
-    let sp = spec.as_ptr();
-    let mut rp = [core::ptr::null::<f64>(); NR];
-    let mut ap = [core::ptr::null_mut::<f64>(); NR];
-    for r in 0..NR {
-        rp[r] = rows.get_unchecked(r).as_ptr();
-        ap[r] = accs.get_unchecked_mut(r).as_mut_ptr();
-    }
-    for c in 0..m / 2 {
-        let o = c * 2;
-        let xrv = vld1q_f64(sp.add(o));
-        let xiv = vld1q_f64(sp.add(m + o));
-        for r in 0..NR {
-            let (row, acc) = (rp[r], ap[r]);
-            let yrv = vld1q_f64(row.add(o));
-            let yiv = vld1q_f64(row.add(m + o));
-            let mut accr = vld1q_f64(acc.add(o));
-            accr = vfmaq_f64(accr, xrv, yrv);
-            accr = vfmsq_f64(accr, xiv, yiv);
-            vst1q_f64(acc.add(o), accr);
-            let mut acci = vld1q_f64(acc.add(m + o));
-            acci = vfmaq_f64(acci, xrv, yiv);
-            acci = vfmaq_f64(acci, xiv, yrv);
-            vst1q_f64(acc.add(m + o), acci);
         }
     }
     if m % 2 == 1 {
