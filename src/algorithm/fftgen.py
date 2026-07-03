@@ -249,3 +249,37 @@ for j in range(0, M, 2):
         emit(f"    *out.add({2 * j + 2 + base_off}) = (*out.add({2 * j + 2 + base_off})).wrapping_add({e1});")
 emit("}")
 print("\n".join(lines))
+
+# ---- mac7: fused 7-row MAC over flattened GGSW row / accumulator buffers ----
+# rows: 7 contiguous split-format spectra (7·2M f64); accs: 7·2M f64.
+# FIRST=True overwrites (initializes) the accumulators, eliminating the zeroing pass.
+def emit_mac7(first):
+    name = "mac7_first128" if first else "mac7_add128"
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused 7-row MAC (k+1=7, M=128), {'overwriting (first digit spectrum)' if first else 'accumulating'}:")
+    emit(f"/// rows/accs are flattened 7×2M buffers, every offset a literal.")
+    emit(f"/// SAFETY: spec has 2M f64; rows/accs have 7·2M f64; +simd128.")
+    emit(f"pub unsafe fn {name}(spec: *const f64, rows: *const f64, accs: *mut f64) {{")
+    for o in range(0, M, 2):
+        xr = load("spec", o)
+        xi = load("spec", M + o)
+        for r in range(7):
+            ro = r * 2 * M + o
+            yr, yi = load("rows", ro), load("rows", M + ro)
+            prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
+            pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
+            if first:
+                store("accs", ro, prr)
+                store("accs", M + ro, pii)
+            else:
+                ar = load("accs", ro)
+                ai = load("accs", M + ro)
+                store("accs", ro, add(ar, prr))
+                store("accs", M + ro, add(ai, pii))
+    emit("}")
+    print("\n".join(lines))
+    print()
+
+emit_mac7(first=True)
+emit_mac7(first=False)
