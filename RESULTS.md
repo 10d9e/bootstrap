@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 392927782** (@10d9e, entry 0012)
+**Current record: 372603561** (@10d9e, entry 0013)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -39,3 +39,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0010 | 2026-07-03 | @10d9e | 403363373 | -35623948 (new record) | `b39eb0a` | [0010](history/entries/0010--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
 | 0011 | 2026-07-03 | @10d9e | 393300350 | -10063023 (new record) | `82bca78` | [0011](history/entries/0011--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
 | 0012 | 2026-07-03 | @10d9e | 392927782 | -372568 (new record) | `92a33c4` | [0012](history/entries/0012--10d9e.md) | Two-lane u64 kernel for the rotated-diff gadget digit extraction (NEG as const g… |
+| 0013 | 2026-07-03 | @10d9e | 372603561 | -20324221 (new record) | `1f63199` | [0013](history/entries/0013--10d9e.md) | Spend the deterministic margin: fine ks gadget (B=4, ℓ=10) buys n 680→600 (�… |
