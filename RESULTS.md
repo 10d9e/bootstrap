@@ -39,7 +39,7 @@ reproducible on every machine — local and CI agree exactly.
 | 0010 | 2026-07-03 | @10d9e | 403363373 | -35623948 (new record) | `b39eb0a` | [0010](history/entries/0010--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
 | 0011 | 2026-07-03 | @10d9e | 393300350 | -10063023 (new record) | `82bca78` | [0011](history/entries/0011--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
 | 0012 | 2026-07-03 | @10d9e | 392927782 | -372568 (new record) | `92a33c4` | [0012](history/entries/0012--10d9e.md) | Two-lane u64 kernel for the rotated-diff gadget digit extraction (NEG as const g… |
-| 0013 | 2026-07-03 | @10d9e | 372603561 | -20324221 (new record) | `1f63199` | [0013](history/entries/0013--10d9e.md) | Spend the deterministic margin: fine ks gadget (B=4, ℓ=10) buys n 680→600 (�… |
+| 0013 | 2026-07-03 | @10d9e | 372603561 | -20324221 (new record) | `1f63199` | [0013](history/entries/0013--10d9e.md) | Spend the deterministic margin: fine ks gadget (B=4, ℓ=10) buys n 680→600 (−5.2%… |
 | 0014 | 2026-07-03 | @10d9e | 293976253 | -78627308 (new record) | `7e94aa6` | [0014](history/entries/0014--10d9e.md) | Generated fully-unrolled M=128 FFT kernels (−21.1% gas) Under uniform fuel, lo… |
 | 0015 | 2026-07-03 | @10d9e | 271819810 | -22156443 (new record) | `ab8b820` | [0015](history/entries/0015--10d9e.md) | Flat GGSW layout + generated mac7 kernels; zeroing pass eliminated (−7.5% gas)… |
 | 0016 | 2026-07-03 | @10d9e | 236965986 | -34853824 (new record) | `782fb5e` | [0016](history/entries/0016--10d9e.md) | Flat key-switch key + generated ks row MAC (−12.8% gas) Doubling experiments e… |

@@ -179,8 +179,13 @@ mkdir -p history/entries
   fi
 } > "$entry_file"
 
-short_note="$(echo "$note" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-80)"
-[[ ${#note} -gt 80 ]] && short_note="${short_note}…"
+# Truncate by *characters*, not bytes — GNU `cut -c` counts bytes and can split a
+# multi-byte UTF-8 character, corrupting RESULTS.md (seen at entries 0013/0014).
+short_note="$(NOTE="$note" python3 -c '
+import os, re
+s = re.sub(r"\s+", " ", os.environ["NOTE"]).strip()
+print(s[:80] + ("…" if len(s) > 80 else ""))
+')"
 
 row="| ${entry_id} | ${date_iso} | ${author} | ${score} | ${delta_str} | \`${commit}\` | [${entry_id}](history/entries/${entry_id}-${slug}.md) | ${short_note} |"
 
