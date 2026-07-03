@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 196357261** (@10d9e, entry 0019)
+**Current record: 189121165** (@10d9e, entry 0020)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -46,3 +46,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0017 | 2026-07-03 | @10d9e | 205921014 | -31044972 (new record) | `b36fcd5` | [0017](history/entries/0017--10d9e.md) | SSA-promote the generated FFT: function-local scratch unlocks LLVM store forward… |
 | 0018 | 2026-07-03 | @10d9e | 203631636 | -2289378 (new record) | `5a6f0a6` | [0018](history/entries/0018--10d9e.md) | Fuse the forward FFT into the row MAC (−1.1% gas) fwd_mac7_{first,add}128: the… |
 | 0019 | 2026-07-03 | @10d9e | 196357261 | -7274375 (new record) | `241a80d` | [0019](history/entries/0019--10d9e.md) | Fused key-switch column MAC: all 10 levels in one accumulator pass (−3.6% gas)… |
+| 0020 | 2026-07-03 | @10d9e | 189121165 | -7236096 (new record) | `88ce801` | [0020](history/entries/0020--10d9e.md) | Key-switch gadget ℓ 10→7: fewer levels = less noise past the residual floor (−3.… |
