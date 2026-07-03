@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 205921014** (@10d9e, entry 0017)
+**Current record: 203631636** (@10d9e, entry 0018)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -44,3 +44,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0015 | 2026-07-03 | @10d9e | 271819810 | -22156443 (new record) | `ab8b820` | [0015](history/entries/0015--10d9e.md) | Flat GGSW layout + generated mac7 kernels; zeroing pass eliminated (−7.5% gas)… |
 | 0016 | 2026-07-03 | @10d9e | 236965986 | -34853824 (new record) | `782fb5e` | [0016](history/entries/0016--10d9e.md) | Flat key-switch key + generated ks row MAC (−12.8% gas) Doubling experiments e… |
 | 0017 | 2026-07-03 | @10d9e | 205921014 | -31044972 (new record) | `b36fcd5` | [0017](history/entries/0017--10d9e.md) | SSA-promote the generated FFT: function-local scratch unlocks LLVM store forward… |
+| 0018 | 2026-07-03 | @10d9e | 203631636 | -2289378 (new record) | `5a6f0a6` | [0018](history/entries/0018--10d9e.md) | Fuse the forward FFT into the row MAC (−1.1% gas) fwd_mac7_{first,add}128: the… |
