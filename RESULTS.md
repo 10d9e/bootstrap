@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 403363373** (@10d9e, entry 0010)
+**Current record: 393300350** (@10d9e, entry 0011)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -37,3 +37,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0008 | 2026-07-03 | @10d9e | 777889231 | **boolean** | `08a0c82` | [0008](history/entries/0008--10d9e.md) | twiddle-free h=1 radix-4 stage kernel (stride-4 SIMD; official gas harness) |
 | 0009 | 2026-07-03 | @10d9e | 438987321 | -338901910 (new record) | `1476bb2` | [0009](history/entries/0009--10d9e.md) | Port the SIMD kernels to core::arch::wasm32 simd128 (−43.6% gas) The scored bu… |
 | 0010 | 2026-07-03 | @10d9e | 403363373 | -35623948 (new record) | `b39eb0a` | [0010](history/entries/0010--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
+| 0011 | 2026-07-03 | @10d9e | 393300350 | -10063023 (new record) | `82bca78` | [0011](history/entries/0011--10d9e.md) | Fused multi-row MAC: one spectrum pass for all k+1 rows (−8.1% gas) The extern… |
