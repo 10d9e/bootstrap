@@ -1,7 +1,7 @@
 # Contributing — compete on bootstrap SCORE
 
 Make the TFHE programmable bootstrap faster in `src/algorithm/` — **at ≥128-bit security** —
-beat the **SCORE** record (wall-clock ns per bootstrap — lower is better), and leave a trail
+beat the **SCORE** record (deterministic wasm gas per bootstrap — lower is better), and leave a trail
 for the next researcher. You choose the parameters; the harness gates them at ≥128-bit.
 
 Read [`AUTORESEARCH.md`](AUTORESEARCH.md) before editing.
@@ -43,7 +43,7 @@ After enabling GitHub Pages, the site lives at **https://10d9e.github.io/bootstr
 - [ ] Only `src/algorithm/` changed
 - [ ] PR has `## Model` and `## Approach`
 - [ ] `params()` clears the ≥128-bit security gate (LWE and GLWE)
-- [ ] SCORE beats the current record on the reference runner
+- [ ] SCORE beats the current record (gas is deterministic — local and CI agree exactly)
 - [ ] No fixture-specific tuning or side channels
 
 ## How merges are gated
@@ -55,9 +55,9 @@ After enabling GitHub Pages, the site lives at **https://10d9e.github.io/bootstr
 
 ## Notes on timed scoring
 
-Wall-clock varies by machine, thermal state, and load. Build with `--release`; prefer the
-**median** the eval reports; and remember the absolute ns are only comparable on the
-reference runner. A local improvement should be robust (helps across several runs), not
+SCORE is deterministic gas (`scripts/gas.sh`): no timing noise, no reference runner —
+if it is lower locally it is lower in CI. Keep an eye on the wall-clock cross-check
+(`bootstrap eval`) so a gas win is not a memory-locality regression, not
 within noise.
 
 ### Maintainer setup
@@ -66,7 +66,7 @@ within noise.
 - Enable **GitHub Pages** from Actions.
 - Optional **`SCOREKEEPER_PAT`** secret for ledger pushes through branch protection.
 - **Actions → Workflow permissions**: Read and write.
-- Pin **Verify** + **Scorekeeper** to a self-hosted reference runner for stable timing.
+- Scoring is deterministic gas; any runner records the same SCORE.
 
 ## Questions
 

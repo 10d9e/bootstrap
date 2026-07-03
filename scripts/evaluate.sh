@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Evaluate one candidate: boundary guard -> correctness gate -> wall-clock score.
+# Evaluate one candidate: boundary guard -> correctness gate -> deterministic gas score.
 # FROZEN — do not edit as part of autoresearch.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,8 +17,4 @@ if ! cargo test --release >/tmp/bootstrap_test.log 2>&1; then
 fi
 grep -E "test result" /tmp/bootstrap_test.log
 
-echo "== build =="
-cargo build --release --quiet
-
-echo "== score (wall-clock; lower is better) =="
-./target/release/bootstrap eval
+bash scripts/gas.sh

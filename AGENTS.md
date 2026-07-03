@@ -2,7 +2,7 @@
 
 ## Goal
 
-Minimize **SCORE** (wall-clock ns for one programmable bootstrap) — subject to **≥128-bit
+Minimize **SCORE** (deterministic wasm gas for one programmable bootstrap) — subject to **≥128-bit
 security**. You pick the parameters; any secure choice is allowed.
 
 ## Editable

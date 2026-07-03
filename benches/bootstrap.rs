@@ -1,4 +1,4 @@
-//! Wall-clock timing benchmark for the programmable bootstrap. The SCORE is wall-clock
+//! Wall-clock timing benchmark for the programmable bootstrap. The SCORE is deterministic gas
 //! (see `bootstrap eval`); this criterion bench is the detailed cross-check.
 //!
 //! Run with `cargo bench`.

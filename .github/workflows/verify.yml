@@ -15,7 +15,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned toolchain + wasm target: the SCORE is deterministic wasm fuel and
+      # depends on codegen, so CI must build the exact toolchain in rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 

@@ -1,0 +1,7 @@
+# FROZEN — do not edit as part of autoresearch.
+# The SCORE is deterministic wasm fuel, which depends on codegen: pinning the
+# toolchain makes the guest bytes — and therefore the score — identical on every
+# machine and in CI.
+[toolchain]
+channel = "1.95.0"
+targets = ["wasm32-unknown-unknown"]

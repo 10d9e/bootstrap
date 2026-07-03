@@ -60,14 +60,20 @@ a window between the security floor and the message gap.
 
 ## Score
 
-**SCORE = median wall-clock nanoseconds for one `bootstrap`, lower is better.** `keygen`
-time does not count. Timing is machine-dependent — the official winner is determined on a
-**fixed reference runner**.
+**SCORE = deterministic wasm gas for one `bootstrap`, lower is better.** The crate is
+compiled to `wasm32-unknown-unknown` with `+simd128` on the pinned toolchain and one
+bootstrap is metered under wasmtime fuel (≈ one unit per executed instruction) —
+`scripts/gas.sh` locally, the same in CI. Gas is bit-for-bit reproducible: local and CI
+scores agree exactly, so any strict improvement is submittable. `keygen`, the correctness
+fixtures and the (in-VM, deterministic) noise-margin gate are unmetered. The scored code
+path is single-threaded wasm: arch-specific intrinsics (`NEON`/`AVX2`) do not run in it —
+the vector ISA of the benchmark is `core::arch::wasm32` simd128.
 
 ## Ideas
 
-- Real native SIMD (AVX2/AVX-512, NEON) or a hand-tuned FFT vs the generic `rustfft`.
-- An exact NTT if it beats the f64 transform on this CPU.
+- Hand-written wasm simd128 kernels (`core::arch::wasm32`) for the FFT, the pointwise
+  MAC, the decomposition — the scored build vectorizes only what simd128 expresses.
+- An exact NTT if it costs less gas than the f64 transform.
 - Find a *cheaper* secure parameter corner: smaller `n` with larger `lwe_sigma`, a different
   `(k, N)` split, fewer decomposition levels — anything that clears the gate and bootstraps.
 - Deeper register/buffer tiling, batched transforms, parallel CMux.

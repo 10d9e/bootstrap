@@ -53,14 +53,10 @@ if (( ! ci_mode )); then
   bash scripts/guard.sh
 fi
 
-if [[ ! -x ./target/release/bootstrap ]]; then
-  cargo build --release --quiet
-fi
-
-echo "== score (for snapshot) =="
-eval_out="$(./target/release/bootstrap eval 2>&1)" || {
+echo "== score (for snapshot; deterministic gas) =="
+eval_out="$(bash scripts/gas.sh 2>&1)" || {
   echo "$eval_out"
-  echo "record.sh: eval failed" >&2
+  echo "record.sh: gas scoring failed" >&2
   exit 1
 }
 echo "$eval_out"

@@ -4,22 +4,34 @@ Leaderboard of recorded submissions. Full narratives live in
 [`history/entries/`](history/entries/).
 
 Every submission must be **≥128-bit secure** (standard lattice-estimator model — primal-uSVP
-with BDGL16 sieving gate-count — checked by the built-in estimator). SCORE is median
-wall-clock nanoseconds for one programmable bootstrap (lower is better), comparable only on
-the fixed reference runner.
+with BDGL16 sieving gate-count — checked by the built-in estimator). **SCORE is
+deterministic wasm gas**: the wasmtime fuel (≈ executed instructions, `+simd128`, pinned
+toolchain) consumed by one programmable bootstrap (lower is better). Gas is bit-for-bit
+reproducible on every machine — local and CI agree exactly.
+
+> **Scoring changed after entry 0008** from wall-clock nanoseconds to **deterministic gas**.
+> Wall-clock had wedged the ledger: the record was set on hardware the CI runner could not
+> match, so valid improvements failed the "must beat record" integrity check with scores
+> that were 2–3× off for machine reasons alone. Boolean-era entries (0003–0007) were
+> **re-scored** with a replica gas harness at their recorded commits (identical metering;
+> ~0.3% crate-boundary codegen skew vs the in-crate harness). Entry 0008 carries the
+> official in-crate number. Historical wall-clock figures remain in each entry's narrative.
 
 > **Challenge spec changed at entry 0003** to a **boolean gate bootstrap**
 > (`REQUIRED_MESSAGE_BITS = 2`, the rs-tfhe / CGGI setting). Entries 0000–0002 used the earlier
-> **4-message** spec (`message_bits = 3`, a tighter noise budget) and their scores are **not
-> directly comparable** to 0003+.
+> **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
+> are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 10722584** (@10d9e, entry 0005 — boolean, k=4/N=256 module split + n floor; ~32% under rs-tfhe)
+**Current record: 777889231** (@10d9e, entry 0008 — boolean, twiddle-free h=1 radix-4 stage kernel)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
-| 0000 | 2026-06-28 | @10d9e | 49499417 | 4-msg | `secure` | [0000](history/entries/0000-baseline.md) | 128-bit f64-FFT CGGI baseline at N=2048 |
-| 0001 | 2026-06-28 | @10d9e | 32413625 | 4-msg | `rstfhe` | [0001](history/entries/0001--10d9e.md) | rs-tfhe-style N=1024 params (n=768), 132/129.6-bit |
-| 0002 | 2026-06-29 | @10d9e | 18412583 | 4-msg | `fastpbs` | [0002](history/entries/0002--10d9e.md) | hand radix-4 SIMD FFT, split spectra, branchless decompose, fully-SIMD FFT scalar passes |
-| 0003 | 2026-06-29 | @10d9e | 14878208 | **boolean** | `boolgate` | [0003](history/entries/0003--10d9e.md) | **boolean gate** at n=700 — beats rs-tfhe (~14.4 vs 14.7 ms, same machine/params; faster hand FFT) |
-| 0004 | 2026-06-29 | @10d9e | 11633833 | **boolean** | `knsplit` | [0004](history/entries/0004--10d9e.md) | **module-LWE (k=4,N=256) split** — FFT work ∝(k+1)/(2k); ~9.9ms best, ~32% under rs-tfhe, margin 4.5 |
-| 0005 | 2026-06-29 | @10d9e | 10722584 | **boolean** | `nfloor` | [0005](history/entries/0005--10d9e.md) | n→680 (LWE security floor); k=4/N=256/ℓ=3/D=1024 pinned as the structural optimum |
+| 0000 | 2026-06-28 | @10d9e | — | 4-msg | `secure` | [0000](history/entries/0000-baseline.md) | 128-bit f64-FFT CGGI baseline at N=2048 (49.5ms wall, pre-gas) |
+| 0001 | 2026-06-28 | @10d9e | — | 4-msg | `rstfhe` | [0001](history/entries/0001--10d9e.md) | rs-tfhe-style N=1024 params (n=768), 132/129.6-bit (32.4ms wall, pre-gas) |
+| 0002 | 2026-06-29 | @10d9e | — | 4-msg | `fastpbs` | [0002](history/entries/0002--10d9e.md) | hand radix-4 SIMD FFT, split spectra, branchless decompose (18.4ms wall, pre-gas) |
+| 0003 | 2026-06-29 | @10d9e | 1763550042 | **boolean** | `adc0b35` | [0003](history/entries/0003--10d9e.md) | **boolean gate** at n=700 — beats rs-tfhe (14.9ms wall then; gas re-based) |
+| 0004 | 2026-06-29 | @10d9e | 1210914820 | **boolean** | `608d757` | [0004](history/entries/0004--10d9e.md) | **module-LWE (k=4,N=256) split** — FFT work ∝(k+1)/(2k) (11.6ms wall then; gas re-based) |
+| 0005 | 2026-06-29 | @10d9e | 1176291817 | **boolean** | `47d0752` | [0005](history/entries/0005--10d9e.md) | n→680 (LWE security floor); k=4/N=256/ℓ=3 pinned as ℓ=3-era optimum (gas re-based) |
+| 0006 | 2026-07-03 | @10d9e | 885387922 | **boolean** | `3da4ad0` | [0006](history/entries/0006--10d9e.md) | **ℓ=1 gadget via deep-σ GLWE** (k=6, N=256, D=1536) — 25% fewer transforms/MACs (gas re-based) |
+| 0007 | 2026-07-03 | @10d9e | 840327182 | **boolean** | `89016e6` | [0007](history/entries/0007--10d9e.md) | fused CMux glue: in-place rotate−diff−decompose + accumulate-on-inverse (gas re-based) |
+| 0008 | 2026-07-03 | @10d9e | 777889231 | **boolean** | `08a0c82` | [0008](history/entries/0008--10d9e.md) | twiddle-free h=1 radix-4 stage kernel (stride-4 SIMD; official gas harness) |

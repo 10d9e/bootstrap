@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Scorekeeper — SCORE phase. FROZEN — do not edit as part of autoresearch.
-# Records the authoritative wall-clock SCORE measured by evaluate.sh on merge.
+# Records the authoritative deterministic gas SCORE measured by evaluate.sh on merge.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

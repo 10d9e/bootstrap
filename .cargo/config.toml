@@ -1,0 +1,5 @@
+# FROZEN — do not edit as part of autoresearch.
+# The gas guest is always built with 128-bit wasm SIMD enabled: simd128 is the
+# canonical vector ISA of the benchmark (deterministic, identical on every host).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

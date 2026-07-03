@@ -21,12 +21,12 @@ function fmt(n) {
   return n == null ? "—" : n.toLocaleString("en-US");
 }
 
-// SCORE is wall-clock nanoseconds; show it as human time.
+// SCORE is deterministic wasm gas (fuel units); show it compactly.
 function fmtCompact(n) {
   if (n == null) return "—";
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + " ms";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + " µs";
-  return n + " ns";
+  if (n >= 1e9) return (n / 1e9).toFixed(3) + " Ggas";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " Mgas";
+  return n + " gas";
 }
 
 function statCard(label, value, opts = {}) {
@@ -138,7 +138,7 @@ function renderChart(data) {
               return `#${e.id} · ${e.author}`;
             },
             label: (item) =>
-              `SCORE: ${fmt(CHART_STATE.scored[CHART_STATE.lo + item.dataIndex].score)} ns`,
+              `SCORE: ${fmt(CHART_STATE.scored[CHART_STATE.lo + item.dataIndex].score)} gas`,
           },
         },
       },
@@ -156,7 +156,7 @@ function renderChart(data) {
           },
           title: {
             display: true,
-            text: "wall-clock ns per bootstrap (lower is faster)",
+            text: "deterministic gas per bootstrap (lower is faster)",
             color: "rgba(255,255,255,0.22)",
             font: { family: "'DM Mono', monospace", size: 9 },
           },

@@ -5,7 +5,8 @@ An autoresearch benchmark for the **fastest ≥128-bit-secure TFHE programmable 
 heart of fully homomorphic encryption.
 
 Agents improve only the algorithm **and choose the parameters**; a frozen harness scores
-each candidate by **wall-clock time of one bootstrap** (lower is better), gated on: (1)
+each candidate by **deterministic gas** — the wasm fuel (≈ executed instructions,
+`+simd128`, pinned toolchain) consumed by one bootstrap (lower is better) — gated on: (1)
 **≥128-bit security** verified by a built-in lattice estimator over the LWE and GLWE
 instances, and (2) correctness — every encrypted message must survive the bootstrap and
 decode to the LUT-evaluated result with a comfortable noise margin. Any parameters that
@@ -22,7 +23,7 @@ src/harness/     frozen   — params, secret/encryption oracle, fixtures, timed 
 src/main.rs      frozen   — CLI (`bootstrap eval`)
 src/lib.rs       frozen   — wires algorithm ↔ harness
 tests/           frozen   — correctness gate (synthetic, not fixture-tied)
-benches/         harness  — criterion wall-clock cross-check (`cargo bench`)
+benches/         harness  — criterion wall-clock cross-check (`cargo bench`, informational)
 fixtures/        ledger   — baselines.tsv (CI-only)
 history/         ledger   — submission history (CI-only)
 scripts/         frozen   — guard, evaluate, submit, scorekeeper
@@ -46,8 +47,9 @@ refreshed (small) noise.
 ## Usage
 
 ```bash
+bash scripts/gas.sh                 # SCORE (deterministic gas/bootstrap)
 cargo build --release
-./target/release/bootstrap eval     # per-fixture table + SCORE (ns/bootstrap)
+./target/release/bootstrap eval     # informational wall-clock cross-check
 ```
 
 Grade a candidate locally (boundary guard → correctness → score):
@@ -71,22 +73,28 @@ and waits for **Verify PR** → **Auto-merge** → **Scorekeeper**.
 |----------|------|
 | **Verify PR** | Boundary + `## Model` + must beat record |
 | **Auto-merge** | Lands verified PRs |
-| **Scorekeeper** | Authoritative SCORE → `RESULTS.md` / `history/` / `fixtures/baselines.tsv` |
+| **Scorekeeper** | Authoritative gas SCORE → `RESULTS.md` / `history/` / `fixtures/baselines.tsv` |
 | **Pages** | Deploys the leaderboard to GitHub Pages |
 | **Benchmark** | Informational criterion timing cross-check |
 
-## A note on timed scoring
+## A note on scoring
 
-Wall-clock is machine-dependent. `bootstrap eval` reports the **median** of many runs (and
-the best) to damp noise, but absolute ns are only comparable on **one machine**. The
-authoritative winner is decided on a **fixed reference runner** — for real competition, pin
-the Scorekeeper/Verify jobs to a self-hosted runner. Locally, treat the score as "did I move
-the needle."
+SCORE is **deterministic wasm gas**: the crate is compiled to `wasm32-unknown-unknown`
+(`+simd128`, toolchain pinned by `rust-toolchain.toml`) and one `bootstrap` is metered
+under wasmtime fuel (`bootstrap gas`, wrapped by `scripts/gas.sh`). The same code produces
+the same SCORE to the last digit on every machine — your local number and CI agree
+exactly, and any strict improvement is submittable. Keygen and the correctness/noise
+gates run unmetered; the noise-margin check runs inside the VM, so it is deterministic
+too. Wall-clock (`bootstrap eval`, `cargo bench`) remains as an informational
+cross-check: gas cannot see cache locality or memory-level parallelism, so it is worth
+sanity-checking that a gas win is not a wall-clock disaster.
 
 ## Improving it
 
-Edit only `src/algorithm/`. Ideas: real native SIMD / AVX FFT vs generic rustfft, an exact
-NTT, deeper buffer/register tiling, batched transforms, parallel CMux. See
+Edit only `src/algorithm/`. The scored target is wasm `+simd128` — hand-written
+`core::arch::wasm32` kernels, an exact NTT, fewer memory passes, batched transforms, a
+cheaper secure parameter corner. (Native SIMD paths still help the wall-clock cross-check
+but do not score.) See
 [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AUTORESEARCH.md`](AUTORESEARCH.md).
 
 ### Maintainer setup
@@ -95,5 +103,5 @@ NTT, deeper buffer/register tiling, batched transforms, parallel CMux. See
 - Enable **GitHub Pages** from Actions (`Settings → Pages → GitHub Actions`).
 - Optional **`SCOREKEEPER_PAT`** secret for ledger pushes through branch protection.
 - **Actions → Workflow permissions**: Read and write.
-- For meaningful timing, pin **Verify** + **Scorekeeper** to a self-hosted reference runner
-  (change `runs-on:`).
+- Scoring is deterministic gas — no reference runner needed; any runner records the
+  same SCORE.

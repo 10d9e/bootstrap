@@ -7,6 +7,9 @@ description = "TFHE programmable-bootstrap autoresearch harness (wall-clock scor
 [lib]
 name = "bootstrap"
 path = "src/lib.rs"
+# rlib → the native CLI/tests; cdylib → the wasm *gas guest* (the deterministically
+# metered build that produces the SCORE, see src/harness/gas.rs).
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "bootstrap"
@@ -16,6 +19,11 @@ path = "src/main.rs"
 # Submitters may keep it, swap it for an NTT, or replace the whole transform.
 [dependencies]
 rustfft = "6"
+
+# The gas meter host (native only): runs the wasm guest under wasmtime with fuel
+# metering. Never compiled into the guest itself.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wasmtime = "24"
 
 [dev-dependencies]
 criterion = "0.5"

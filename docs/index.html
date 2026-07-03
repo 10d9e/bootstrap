@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>bootstrap — TFHE Programmable Bootstrap Leaderboard</title>
-  <meta name="description" content="Live leaderboard for the bootstrap TFHE programmable-bootstrap autoresearch benchmark (wall-clock scored)." />
+  <meta name="description" content="Live leaderboard for the bootstrap TFHE programmable-bootstrap autoresearch benchmark (deterministic gas scored)." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="./styles.css" />
@@ -16,7 +16,7 @@
         <span class="logo-mark">bs</span>
         <div class="title-block">
           <h1>TFHE Programmable Bootstrap Leaderboard</h1>
-          <p class="tagline">Lower is better — wall-clock ns per bootstrap, at ≥128-bit security.</p>
+          <p class="tagline">Lower is better — deterministic wasm gas per bootstrap, at ≥128-bit security.</p>
         </div>
       </div>
       <div class="header-actions">
@@ -86,7 +86,7 @@
       <div class="instructions-body">
         <section class="d-sec">
           <h3>The objective</h3>
-          <p class="note">Minimize <strong>SCORE</strong> — median <strong>wall-clock nanoseconds</strong> for one programmable bootstrap (CGGI blind rotation + sample-extract + key-switch) that is <strong>≥128-bit secure</strong>. You choose the parameters; any secure choice is allowed. Lower is faster. Only submissions that beat the current record (on the reference runner) can merge.</p>
+          <p class="note">Minimize <strong>SCORE</strong> — <strong>deterministic wasm gas</strong> (wasmtime fuel, +simd128, pinned toolchain) for one programmable bootstrap (CGGI blind rotation + sample-extract + key-switch) that is <strong>≥128-bit secure</strong>. You choose the parameters; any secure choice is allowed. Gas is bit-for-bit reproducible: your local score and CI agree exactly. Only submissions that strictly beat the current record can merge.</p>
         </section>
         <section class="d-sec">
           <h3>Rules</h3>

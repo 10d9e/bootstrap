@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run evaluate and fail unless SCORE beats the record on the base branch.
 # FROZEN — do not edit as part of autoresearch.
-# NOTE: SCORE is wall-clock ns — only comparable on a fixed reference runner.
+# SCORE is deterministic wasm gas (fuel) — identical on every machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,7 +38,7 @@ echo "Candidate SCORE: $score ns"
 
 if (( score >= best )); then
   echo "::error::SCORE $score does not beat the current record $best (lower is better)"
-  echo "::error::(wall-clock is noisy — beat the record by a clear margin on the reference runner)"
+  echo "::error::(SCORE is deterministic gas — any strict improvement counts, but it must be strict)"
   exit 1
 fi
 

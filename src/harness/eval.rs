@@ -17,12 +17,14 @@ use crate::harness::params::{
     SECURITY_BITS_REQUIRED,
 };
 
-const SECRET_SEED: u64 = 0x5EED_5EED;
-const KEYGEN_SEED: u64 = 0xB0_07_57_A9;
+pub const SECRET_SEED: u64 = 0x5EED_5EED;
+pub const KEYGEN_SEED: u64 = 0xB0_07_57_A9;
 const WARMUP: usize = 3;
 const ITERS: usize = 21; // odd → exact median
+/// Output-noise sample count for the σ estimate (shared with the gas harness).
+pub const NOISE_SAMPLES: usize = 64;
 /// Minimum decryption-failure margin (bits): log2(gap/σ) ≥ 3.5 ⇒ failure ≈ 2⁻⁶⁰.
-const MARGIN_MIN_BITS: f64 = 3.5;
+pub const MARGIN_MIN_BITS: f64 = 3.5;
 
 pub fn run() -> i32 {
     let p = params();
@@ -78,7 +80,7 @@ pub fn run() -> i32 {
     // failure-probability correctness measure, not a worst single sample).
     let lut = fixtures::timing_lut();
     let out_msg = lut.values[fixtures::TIMING_MESSAGE as usize];
-    let n_samples = 64;
+    let n_samples = NOISE_SAMPLES as u64;
     let mut sumsq = 0.0f64;
     for i in 0..n_samples {
         let ct = encrypt(p, &sk, fixtures::TIMING_MESSAGE, 0xA50_000 + i);

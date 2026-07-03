@@ -1,42 +1,42 @@
 {
   "repo": "10d9e/bootstrap",
-  "generatedAt": "2026-06-29T23:03:35Z",
-  "baseline": 49499417,
+  "generatedAt": "2026-07-03T16:19:59Z",
+  "baseline": 1763550042,
   "baselines": [
+    {
+      "id": "h1_stage",
+      "label": "h1_stage",
+      "score": 777889231
+    },
+    {
+      "id": "fused_cmux",
+      "label": "fused_cmux",
+      "score": 840327182
+    },
+    {
+      "id": "ell1_deep_sigma",
+      "label": "ell1_deep_sigma",
+      "score": 885387922
+    },
     {
       "id": "nfloor",
       "label": "nfloor",
-      "score": 10722584
+      "score": 1176291817
     },
     {
       "id": "boolgate_knsplit",
       "label": "boolgate_knsplit",
-      "score": 11633833
+      "score": 1210914820
     },
     {
       "id": "boolgate_n700",
       "label": "boolgate_n700",
-      "score": 14878208
-    },
-    {
-      "id": "fastpbs",
-      "label": "fastpbs",
-      "score": 18412583
-    },
-    {
-      "id": "rstfhe_n1024",
-      "label": "rstfhe_n1024",
-      "score": 32382959
-    },
-    {
-      "id": "baseline_n2048",
-      "label": "baseline_n2048",
-      "score": 49499417
+      "score": 1763550042
     }
   ],
   "record": {
-    "id": "0005",
-    "score": 10722584,
+    "id": "0008",
+    "score": 777889231,
     "author": "@10d9e"
   },
   "entries": [
@@ -45,7 +45,7 @@
       "date": "2026-06-28",
       "author": "@10d9e",
       "model": "\u2014",
-      "score": 49499417,
+      "score": null,
       "delta": "4-msg",
       "deltaValue": 4,
       "commit": "secure",
@@ -56,17 +56,14 @@
       "approach": "First **\u2265128-bit-secure** baseline. A TFHE programmable bootstrap (CGGI blind rotation +\nsample-extract + key-switch) over an approximate f64 complex-FFT negacyclic multiplier\n(folded length-N/2 FFT). Parameters chosen to clear the harness's classical core-SVP gate:\n\n- input/output LWE: `n=1024`, `\u03c3=2^44` \u2192 **130.8-bit** core-SVP.\n- GLWE: `k=1, N=2048` (dim 2048), `\u03c3=2^29` \u2192 **163.8-bit** core-SVP.\n- `pbs \u2113=2 baselog=12`, `ks \u2113=5 baselog=4`, 4-message space.\n\nThe large LWE noise needed for security is rounded away by the mod-switch on input; the\nkey-switch / bootstrap-key noise lands in the output, leaving a comfortable margin\n(~7-9 bits) below the message gap.",
       "iterationNotes": "",
       "algoChanges": "(none \u2014 starting point)",
-      "evalSnapshot": "params: n=1024 k=1 N=2048 | LWE \u03c3=2^44.0 dim 1024 \u2192 130.8 bits | GLWE \u03c3=2^29.0 dim 2048 \u2192 163.8 bits\nsecurity gate: OK (\u2265128 core-SVP bits)\nfixture           got want    margin  ok\nidentity/m0         0    0     9.4b  OK\nincrement/m0        1    1     9.4b  OK\nidentity/m1         1    1     6.8b  OK\nincrement/m1        2    2     6.6b  OK\nidentity/m2         2    2     7.6b  OK\nincrement/m2        3    3     7.7b  OK\nidentity/m3         3    3     8.9b  OK\nincrement/m3        0    0     9.4b  OK\n--------------------------------------------\n\nSCORE: 49499417 ns/bootstrap  (median of 21; best 48340084 ns) \u2014 LOWER IS BETTER\n       = 49.499 ms",
-      "scoreRank": 6,
-      "isRecord": true,
-      "isNonWinning": true
+      "evalSnapshot": "params: n=1024 k=1 N=2048 | LWE \u03c3=2^44.0 dim 1024 \u2192 130.8 bits | GLWE \u03c3=2^29.0 dim 2048 \u2192 163.8 bits\nsecurity gate: OK (\u2265128 core-SVP bits)\nfixture           got want    margin  ok\nidentity/m0         0    0     9.4b  OK\nincrement/m0        1    1     9.4b  OK\nidentity/m1         1    1     6.8b  OK\nincrement/m1        2    2     6.6b  OK\nidentity/m2         2    2     7.6b  OK\nincrement/m2        3    3     7.7b  OK\nidentity/m3         3    3     8.9b  OK\nincrement/m3        0    0     9.4b  OK\n--------------------------------------------\n\nSCORE: 49499417 ns/bootstrap  (median of 21; best 48340084 ns) \u2014 LOWER IS BETTER\n       = 49.499 ms"
     },
     {
       "id": "0001",
       "date": "2026-06-28",
       "author": "@10d9e",
       "model": "opus 4.8",
-      "score": 32413625,
+      "score": null,
       "delta": "4-msg",
       "deltaValue": 4,
       "commit": "rstfhe",
@@ -77,17 +74,14 @@
       "approach": "rs-tfhe-style **N=1024** parameters (the [rs-tfhe](https://github.com/thedonutfactory/rs-tfhe)\n128-bit gate-bootstrap shape), adapted to this challenge's q=2^64 / 4-message space. Halving\nthe ring degree from the N=2048 baseline roughly halves the FFT work. Same f64-FFT CGGI\nbootstrap; **only `src/algorithm/` changed** (parameters + decomposition).\n\n- LWE: `n=768`, `\u03c3=2^46` \u2192 **132-bit**. (rs-tfhe uses n=700; our 4-message space has a\n  tighter noise budget than its boolean gate, so a slightly larger n lets `lwe_sigma` drop\n  and cuts key-switch noise.)\n- GLWE: `k=1, N=1024`, `\u03c3=2^39` \u2192 **129.6-bit**.\n- `pbs \u2113=3 baselog=7` (21-bit), `ks \u2113=8 baselog=2` (fine key-switch). Output noise \u03c3\u22482^55.3\n  \u21d2 failure margin ~4.7 bits (\u2248 2^-130).\n\nThe SPQLIOS AVX/FMA assembly FFT that gives rs-tfhe its ~15 ms is a C++/assembly build\n(`cc` + `build.rs`) outside `src/algorithm/`, so it cannot be ported here; with the\ngeneric rustfft this lands ~32 ms. A hand-written `core::arch` AVX FFT inside `src/algorithm/`\n(allowed) is the path toward rs-tfhe's speed.",
       "iterationNotes": "",
       "algoChanges": "src/algorithm/mod.rs: params() \u2014 N 2048->1024, n 1024->768, retuned \u03c3/decomposition",
-      "evalSnapshot": "params: n=768 k=1 N=1024 | LWE \u03c3=2^46.0 dim 768 \u2192 132.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        2    2  OK\nidentity/m2         2    2  OK\nincrement/m2        3    3  OK\nidentity/m3         3    3  OK\nincrement/m3        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^55.3, failure margin 4.7 bits (need \u22653.5)\n\nSCORE: 32413625 ns/bootstrap  (median of 21; best 31723917 ns) \u2014 LOWER IS BETTER\n       = 32.414 ms",
-      "scoreRank": 5,
-      "isRecord": true,
-      "isNonWinning": true
+      "evalSnapshot": "params: n=768 k=1 N=1024 | LWE \u03c3=2^46.0 dim 768 \u2192 132.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        2    2  OK\nidentity/m2         2    2  OK\nincrement/m2        3    3  OK\nidentity/m3         3    3  OK\nincrement/m3        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^55.3, failure margin 4.7 bits (need \u22653.5)\n\nSCORE: 32413625 ns/bootstrap  (median of 21; best 31723917 ns) \u2014 LOWER IS BETTER\n       = 32.414 ms"
     },
     {
       "id": "0002",
       "date": "2026-06-29",
       "author": "@10d9e",
       "model": "opus 4.8",
-      "score": 18412583,
+      "score": null,
       "delta": "4-msg",
       "deltaValue": 4,
       "commit": "fastpbs",
@@ -98,29 +92,26 @@
       "approach": "Rewrote the bootstrap inner loop (`src/algorithm/fft.rs` + `mod.rs`); **params unchanged**\nfrom entry 0001 (still 128-bit, \u03c3-margin ~4.6 bits). Benchmarking [rs-tfhe](https://github.com/thedonutfactory/rs-tfhe)\non the same machine was the key: it hits **14.8 ms / gate with rustfft** (its SPQLIOS AVX path\nis commented out), and its per-FFT cost (~1.9 \u00b5s) is close to ours \u2014 so the gap was **not the\nFFT** but the per-CMux glue. Fixes, in order of impact:\n\n1. **Inline, batched gadget decomposition** \u2014 was 2048 `decompose()` calls (each returning an\n   `[i64;8]`) per CMux; now one inline pass with sequential writes. (Biggest win.)\n2. **Monomial rotation via `copy_from_slice`** \u2014 two contiguous regions (vectorized memcpy +\n   a negation loop) instead of branchy scattered writes.\n3. **Split-format (SoA) spectra** end-to-end (`[re(M)|im(M)]`) so the GGSW external-product\n   pointwise MAC auto-vectorizes (matches rs-tfhe's `fma_in_fd`).\n4. **Hand-written radix-4 SIMD FFT** (NEON / AVX2+FMA / scalar, runtime-dispatched; fused\n   negacyclic twist/untangle; bit-reversal folded into the twist-pack load). Naive-DFT unit\n   test pins correctness.\n\nResult on this arm64 (M3): **32.4 \u2192 ~22 ms** (~32% faster). Remaining gap to rs-tfhe's 14.8 ms\nis structural: our n=768 (vs 700, +10%) and 4-message space, the q=2^64 float\u2192torus reduce\n(vs their q=2^32), and `Vec<Vec<u64>>` vs fixed `[T;N]` poly layout. KS+extract is ~1.85 ms\n(comparable to theirs). x86 uses the 4-wide AVX2 FFT path (validated via cross-compile; measured on CI).",
       "iterationNotes": "",
       "algoChanges": "src/algorithm/fft.rs:  rustfft \u2192 hand radix-4 SIMD FFT; split-format spectra; fused twist/untangle\nsrc/algorithm/mod.rs:  inline batched decompose; copy_from_slice rotation; split-format pointwise MAC",
-      "evalSnapshot": "params: n=768 k=1 N=1024 | LWE \u03c3=2^46.0 dim 768 \u2192 132.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        2    2  OK\nidentity/m2         2    2  OK\nincrement/m2        3    3  OK\nidentity/m3         3    3  OK\nincrement/m3        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^55.4, failure margin 4.6 bits (need \u22653.5)\n\nSCORE: 18300208 ns/bootstrap  (median of 21; best 17627500 ns) \u2014 LOWER IS BETTER\n       = 18.300 ms",
-      "scoreRank": 4,
-      "isRecord": true,
-      "isNonWinning": true
+      "evalSnapshot": "params: n=768 k=1 N=1024 | LWE \u03c3=2^46.0 dim 768 \u2192 132.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        2    2  OK\nidentity/m2         2    2  OK\nincrement/m2        3    3  OK\nidentity/m3         3    3  OK\nincrement/m3        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^55.4, failure margin 4.6 bits (need \u22653.5)\n\nSCORE: 18300208 ns/bootstrap  (median of 21; best 17627500 ns) \u2014 LOWER IS BETTER\n       = 18.300 ms"
     },
     {
       "id": "0003",
       "date": "2026-06-29",
       "author": "@10d9e",
       "model": "opus 4.8",
-      "score": 14878208,
+      "score": 1763550042,
       "delta": "**boolean**",
       "deltaValue": null,
-      "commit": "boolgate",
+      "commit": "adc0b35",
       "commitFull": "`boolgate`",
       "status": "record (boolean challenge)",
       "entryPath": "history/entries/0003--10d9e.md",
-      "note": "**boolean gate** at n=700 \u2014 beats rs-tfhe (~14.4 vs 14.7 ms, same machine/params; faster hand FFT)",
-      "approach": "**boolean gate** at n=700 \u2014 beats rs-tfhe (~14.4 vs 14.7 ms, same machine/params; faster hand FFT)",
+      "note": "**boolean gate** at n=700 \u2014 beats rs-tfhe (14.9ms wall then; gas re-based)",
+      "approach": "**boolean gate** at n=700 \u2014 beats rs-tfhe (14.9ms wall then; gas re-based)",
       "iterationNotes": "",
       "algoChanges": "",
       "evalSnapshot": "params: n=700 k=1 N=1024 | LWE \u03c3=2^48.0 dim 700 \u2192 134.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^57.3, failure margin 3.7 bits (need \u22653.5)\n\nSCORE: 14878208 ns/bootstrap  (median of 21; best 14816792 ns) \u2014 LOWER IS BETTER\n       = 14.878 ms",
-      "scoreRank": 3,
+      "scoreRank": 6,
       "isRecord": false,
       "isNonWinning": true
     },
@@ -129,19 +120,19 @@
       "date": "2026-06-29",
       "author": "@10d9e",
       "model": "opus 4.8",
-      "score": 11633833,
+      "score": 1210914820,
       "delta": "**boolean**",
       "deltaValue": null,
-      "commit": "knsplit",
+      "commit": "608d757",
       "commitFull": "`knsplit`",
       "status": "record (boolean challenge)",
       "entryPath": "history/entries/0004--10d9e.md",
-      "note": "**module-LWE (k=4,N=256) split** \u2014 FFT work \u221d(k+1)/(2k); ~9.9ms best, ~32% under rs-tfhe, margin 4.5",
-      "approach": "**module-LWE (k=4,N=256) split** \u2014 FFT work \u221d(k+1)/(2k); ~9.9ms best, ~32% under rs-tfhe, margin 4.5",
+      "note": "**module-LWE (k=4,N=256) split** \u2014 FFT work \u221d(k+1)/(2k) (11.6ms wall then; gas re-based)",
+      "approach": "**module-LWE (k=4,N=256) split** \u2014 FFT work \u221d(k+1)/(2k) (11.6ms wall then; gas re-based)",
       "iterationNotes": "",
       "algoChanges": "",
       "evalSnapshot": "params: n=700 k=4 N=256 | LWE \u03c3=2^48.0 dim 700 \u2192 134.0 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^56.5, failure margin 4.5 bits (need \u22653.5)\n\nSCORE: 11633833 ns/bootstrap  (median of 21; best 11184958 ns) \u2014 LOWER IS BETTER\n       = 11.634 ms",
-      "scoreRank": 2,
+      "scoreRank": 5,
       "isRecord": false,
       "isNonWinning": true
     },
@@ -150,20 +141,83 @@
       "date": "2026-06-29",
       "author": "@10d9e",
       "model": "opus 4.8",
-      "score": 10722584,
+      "score": 1176291817,
       "delta": "**boolean**",
       "deltaValue": null,
-      "commit": "nfloor",
+      "commit": "47d0752",
       "commitFull": "`nfloor`",
       "status": "record (boolean challenge)",
       "entryPath": "history/entries/0005--10d9e.md",
-      "note": "n\u2192680 (LWE security floor); k=4/N=256/\u2113=3/D=1024 pinned as the structural optimum",
-      "approach": "n\u2192680 (LWE security floor); k=4/N=256/\u2113=3/D=1024 pinned as the structural optimum",
+      "note": "n\u2192680 (LWE security floor); k=4/N=256/\u2113=3 pinned as \u2113=3-era optimum (gas re-based)",
+      "approach": "n\u2192680 (LWE security floor); k=4/N=256/\u2113=3 pinned as \u2113=3-era optimum (gas re-based)",
       "iterationNotes": "",
       "algoChanges": "",
       "evalSnapshot": "params: n=680 k=4 N=256 | LWE \u03c3=2^48.0 dim 680 \u2192 130.1 bits | GLWE \u03c3=2^39.0 dim 1024 \u2192 129.6 bits\nsecurity gate: OK (\u2265128 bits, standard model)\nfixture           got want  ok\nidentity/m0         0    0  OK\nincrement/m0        1    1  OK\nidentity/m1         1    1  OK\nincrement/m1        0    0  OK\n--------------------------------------------\noutput noise: \u03c3=2^56.9, failure margin 4.1 bits (need \u22653.5)\n\nSCORE: 10722584 ns/bootstrap  (median of 21; best 10643709 ns) \u2014 LOWER IS BETTER\n       = 10.723 ms",
-      "scoreRank": 1,
+      "scoreRank": 4,
       "isRecord": false,
+      "isNonWinning": true
+    },
+    {
+      "id": "0006",
+      "date": "2026-07-03",
+      "author": "@10d9e",
+      "model": "fable 5",
+      "score": 885387922,
+      "delta": "**boolean**",
+      "deltaValue": null,
+      "commit": "3da4ad0",
+      "commitFull": "`3da4ad0` (3da4ad0eb044c47f00e551995d54cef7e07e24dc, PR #1)",
+      "status": "record",
+      "entryPath": "history/entries/0006--10d9e.md",
+      "note": "**\u2113=1 gadget via deep-\u03c3 GLWE** (k=6, N=256, D=1536) \u2014 25% fewer transforms/MACs (gas re-based)",
+      "approach": "**\u2113=1 gadget via deep-\u03c3 GLWE** (k=6, N=256, D=1536) \u2014 25% fewer transforms/MACs (gas re-based)",
+      "iterationNotes": "",
+      "algoChanges": "",
+      "evalSnapshot": "",
+      "scoreRank": 3,
+      "isRecord": true,
+      "isNonWinning": true
+    },
+    {
+      "id": "0007",
+      "date": "2026-07-03",
+      "author": "@10d9e",
+      "model": "fable 5",
+      "score": 840327182,
+      "delta": "**boolean**",
+      "deltaValue": null,
+      "commit": "89016e6",
+      "commitFull": "`89016e6` (89016e6609b095bdbc2abc3ceccb89d6a4ac6d4b, PR #2)",
+      "status": "record",
+      "entryPath": "history/entries/0007--10d9e.md",
+      "note": "fused CMux glue: in-place rotate\u2212diff\u2212decompose + accumulate-on-inverse (gas re-based)",
+      "approach": "fused CMux glue: in-place rotate\u2212diff\u2212decompose + accumulate-on-inverse (gas re-based)",
+      "iterationNotes": "",
+      "algoChanges": "",
+      "evalSnapshot": "",
+      "scoreRank": 2,
+      "isRecord": true,
+      "isNonWinning": true
+    },
+    {
+      "id": "0008",
+      "date": "2026-07-03",
+      "author": "@10d9e",
+      "model": "fable 5",
+      "score": 777889231,
+      "delta": "**boolean**",
+      "deltaValue": null,
+      "commit": "08a0c82",
+      "commitFull": "`08a0c82` (08a0c828bf636d7426200fcd6d347845a07d4764, PR #3)",
+      "status": "record",
+      "entryPath": "history/entries/0008--10d9e.md",
+      "note": "twiddle-free h=1 radix-4 stage kernel (stride-4 SIMD; official gas harness)",
+      "approach": "twiddle-free h=1 radix-4 stage kernel (stride-4 SIMD; official gas harness)",
+      "iterationNotes": "",
+      "algoChanges": "",
+      "evalSnapshot": "",
+      "scoreRank": 1,
+      "isRecord": true,
       "isNonWinning": false
     }
   ]

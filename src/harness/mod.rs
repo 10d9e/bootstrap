@@ -3,6 +3,10 @@
 
 pub mod eval;
 pub mod fixtures;
+#[cfg(target_arch = "wasm32")]
+pub mod gas;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gasmeter;
 pub mod params;
 pub mod security;
 
