@@ -19,7 +19,7 @@
 //! accumulator init + `n` CMux external products (blind rotation) + sample-extract +
 //! key-switch — over an approximate f64 complex-FFT negacyclic multiplier ([`fft`]).
 
-mod fft;
+pub mod fft; // pub so out-of-crate gas profiling can meter individual kernels
 
 use crate::harness::{Lut, Lwe, Params, Rng, SecretKey};
 use fft::{fma, Fourier, NegacyclicFft};

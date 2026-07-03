@@ -333,10 +333,44 @@ pub fn fma(acc: &mut [f64], a: &[f64], b: &[f64]) {
             return;
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the crate is always built with +simd128 (.cargo/config.toml).
+        unsafe { fma_wasm(acc_re, acc_im, a_re, a_im, b_re, b_im, m) };
+        return;
+    }
     #[allow(unreachable_code)]
     for i in 0..m {
         acc_re[i] += a_re[i] * b_re[i] - a_im[i] * b_im[i];
         acc_im[i] += a_re[i] * b_im[i] + a_im[i] * b_re[i];
+    }
+}
+
+/// simd128 MAC for the **scored wasm build** (no fused multiply-add in baseline simd128,
+/// so `acc ± x·y` is an explicit mul then add/sub — deterministic on every engine, unlike
+/// relaxed-simd).
+#[cfg(target_arch = "wasm32")]
+unsafe fn fma_wasm(ar: &mut [f64], ai: &mut [f64], xr: &[f64], xi: &[f64], yr: &[f64], yi: &[f64], m: usize) {
+    use core::arch::wasm32::*;
+    let chunks = m / 2;
+    for c in 0..chunks {
+        let o = c * 2;
+        let xrv = v128_load(xr.as_ptr().add(o) as *const v128);
+        let xiv = v128_load(xi.as_ptr().add(o) as *const v128);
+        let yrv = v128_load(yr.as_ptr().add(o) as *const v128);
+        let yiv = v128_load(yi.as_ptr().add(o) as *const v128);
+        let mut accr = v128_load(ar.as_ptr().add(o) as *const v128);
+        accr = f64x2_add(accr, f64x2_mul(xrv, yrv));
+        accr = f64x2_sub(accr, f64x2_mul(xiv, yiv));
+        v128_store(ar.as_mut_ptr().add(o) as *mut v128, accr);
+        let mut acci = v128_load(ai.as_ptr().add(o) as *const v128);
+        acci = f64x2_add(acci, f64x2_mul(xrv, yiv));
+        acci = f64x2_add(acci, f64x2_mul(xiv, yrv));
+        v128_store(ai.as_mut_ptr().add(o) as *mut v128, acci);
+    }
+    for i in chunks * 2..m {
+        ar[i] += xr[i] * yr[i] - xi[i] * yi[i];
+        ai[i] += xr[i] * yi[i] + xi[i] * yr[i];
     }
 }
 
@@ -408,8 +442,56 @@ mod simd {
                 return;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 2 {
+                unsafe { wasm_twist_pack(coeffs, tr, ti, bitrev, re, im, m) };
+                return;
+            }
+        }
         #[allow(unreachable_code)]
         for j in 0..m {
+            let cr = coeffs[2 * j] as f64;
+            let ci = coeffs[2 * j + 1] as f64;
+            let r = bitrev[j] as usize;
+            re[r] = cr * tr[j] - ci * ti[j];
+            im[r] = cr * ti[j] + ci * tr[j];
+        }
+    }
+
+    /// simd128 twist-pack. simd128 has no i64x2→f64x2 convert, so the digits are converted
+    /// with the exponent-alignment trick — `bits(x + bits(1.5·2^52)) − 1.5·2^52` — exact for
+    /// `|x| < 2^51`, which every gadget digit satisfies (|digit| ≤ B/2, baselog < 52).
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wasm_twist_pack(coeffs: &[i64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
+        use core::arch::wasm32::*;
+        let magic_i = i64x2_splat(0x4338_0000_0000_0000); // bits of 1.5·2^52
+        let magic_f = f64x2_splat(6_755_399_441_055_744.0); // 1.5·2^52
+        let cp = coeffs.as_ptr();
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let v0 = v128_load(cp.add(2 * o) as *const v128); // {c[2o],   c[2o+1]}
+            let v1 = v128_load(cp.add(2 * o + 2) as *const v128); // {c[2o+2], c[2o+3]}
+            let even = i64x2_shuffle::<0, 2>(v0, v1);
+            let odd = i64x2_shuffle::<1, 3>(v0, v1);
+            let cr = f64x2_sub(i64x2_add(even, magic_i), magic_f);
+            let ci = f64x2_sub(i64x2_add(odd, magic_i), magic_f);
+            let trv = v128_load(tr.as_ptr().add(o) as *const v128);
+            let tiv = v128_load(ti.as_ptr().add(o) as *const v128);
+            let pr = f64x2_sub(f64x2_mul(cr, trv), f64x2_mul(ci, tiv));
+            let pi = f64x2_add(f64x2_mul(cr, tiv), f64x2_mul(ci, trv));
+            let r0 = *bitrev.get_unchecked(o) as usize;
+            let r1 = *bitrev.get_unchecked(o + 1) as usize;
+            *rp.add(r0) = f64x2_extract_lane::<0>(pr);
+            *rp.add(r1) = f64x2_extract_lane::<1>(pr);
+            *ip.add(r0) = f64x2_extract_lane::<0>(pi);
+            *ip.add(r1) = f64x2_extract_lane::<1>(pi);
+        }
+        for j in chunks * 2..m {
             let cr = coeffs[2 * j] as f64;
             let ci = coeffs[2 * j + 1] as f64;
             let r = bitrev[j] as usize;
@@ -462,6 +544,13 @@ mod simd {
         {
             if m >= 2 {
                 unsafe { neon_omega_manip(sre, sim, or, oi, bitrev, re, im, m) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 2 {
+                unsafe { wasm_omega_manip(sre, sim, or, oi, bitrev, re, im, m) };
                 return;
             }
         }
@@ -528,6 +617,55 @@ mod simd {
         }
     }
 
+    /// simd128 inverse omega-manip: reversed-lane reads via `i64x2_shuffle::<1,0>`,
+    /// bit-reversed scatter via lane-extract stores.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wasm_omega_manip(sre: &[f64], sim: &[f64], or: &[f64], oi: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
+        use core::arch::wasm32::*;
+        let half = f64x2_splat(0.5);
+        let (sp, sip) = (sre.as_ptr(), sim.as_ptr());
+        let (rp, ip) = (re.as_mut_ptr(), im.as_mut_ptr());
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let skr = v128_load(sp.add(o) as *const v128);
+            let ski = v128_load(sip.add(o) as *const v128);
+            let rr = v128_load(sp.add(m - 2 - o) as *const v128);
+            let ri = v128_load(sip.add(m - 2 - o) as *const v128);
+            let smr = i64x2_shuffle::<1, 0>(rr, rr); // s_{m−1−k}.re
+            let smi = f64x2_neg(i64x2_shuffle::<1, 0>(ri, ri)); // conj ⇒ negate im
+            let er = f64x2_mul(f64x2_add(skr, smr), half);
+            let ei = f64x2_mul(f64x2_add(ski, smi), half);
+            let dr = f64x2_sub(skr, smr);
+            let di = f64x2_sub(ski, smi);
+            let orv = v128_load(or.as_ptr().add(o) as *const v128);
+            let oiv = v128_load(oi.as_ptr().add(o) as *const v128);
+            let orr = f64x2_sub(f64x2_mul(dr, orv), f64x2_mul(di, oiv)); // dr·or − di·oi
+            let oii = f64x2_add(f64x2_mul(dr, oiv), f64x2_mul(di, orv)); // dr·oi + di·or
+            let outr = f64x2_sub(er, oii); // e.re − o.im
+            let outi = f64x2_add(ei, orr); // e.im + o.re
+            let r0 = *bitrev.get_unchecked(o) as usize;
+            let r1 = *bitrev.get_unchecked(o + 1) as usize;
+            *rp.add(r0) = f64x2_extract_lane::<0>(outr);
+            *rp.add(r1) = f64x2_extract_lane::<1>(outr);
+            *ip.add(r0) = f64x2_extract_lane::<0>(outi);
+            *ip.add(r1) = f64x2_extract_lane::<1>(outi);
+        }
+        for k in chunks * 2..m {
+            let km = m - 1 - k;
+            let (skr, ski) = (sre[k], sim[k]);
+            let (smr, smi) = (sre[km], -sim[km]);
+            let (er, ei) = (0.5 * (skr + smr), 0.5 * (ski + smi));
+            let (dr, di) = (skr - smr, ski - smi);
+            let orr = dr * or[k] - di * oi[k];
+            let oii = dr * oi[k] + di * or[k];
+            let r = bitrev[k] as usize;
+            re[r] = er - oii;
+            im[r] = ei + orr;
+        }
+    }
+
     /// Negacyclic untangle: `spec[k] = ½(c_k + conj c_{m−1−k}) + ω_k·(−½i)(c_k − conj c_{m−1−k})`.
     /// SIMD via a reversed-lane (`vext`) load of `c_{m−1−k}` + sequential store (NEON; scalar else).
     #[inline]
@@ -537,6 +675,13 @@ mod simd {
         {
             if m >= 2 {
                 unsafe { neon_untangle(re, im, wr, wi, sre, sim, m) };
+                return;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 2 {
+                unsafe { wasm_untangle(re, im, wr, wi, sre, sim, m) };
                 return;
             }
         }
@@ -595,6 +740,48 @@ mod simd {
         }
     }
 
+    /// simd128 untangle: reversed-lane reads, sequential v128 stores.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wasm_untangle(re: &[f64], im: &[f64], wr: &[f64], wi: &[f64], sre: &mut [f64], sim: &mut [f64], m: usize) {
+        use core::arch::wasm32::*;
+        let half = f64x2_splat(0.5);
+        let nhalf = f64x2_splat(-0.5);
+        let (rp, ip) = (re.as_ptr(), im.as_ptr());
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let ckr = v128_load(rp.add(o) as *const v128);
+            let cki = v128_load(ip.add(o) as *const v128);
+            let rr = v128_load(rp.add(m - 2 - o) as *const v128);
+            let ri = v128_load(ip.add(m - 2 - o) as *const v128);
+            let ccr = i64x2_shuffle::<1, 0>(rr, rr); // [re[m−1−o], re[m−2−o]]
+            let cci = f64x2_neg(i64x2_shuffle::<1, 0>(ri, ri));
+            let er = f64x2_mul(f64x2_add(ckr, ccr), half);
+            let ei = f64x2_mul(f64x2_add(cki, cci), half);
+            let dr = f64x2_sub(ckr, ccr);
+            let di = f64x2_sub(cki, cci);
+            let tr = f64x2_mul(di, half);
+            let ti = f64x2_mul(dr, nhalf);
+            let wrv = v128_load(wr.as_ptr().add(o) as *const v128);
+            let wiv = v128_load(wi.as_ptr().add(o) as *const v128);
+            let pr = f64x2_sub(f64x2_mul(wrv, tr), f64x2_mul(wiv, ti));
+            let pi = f64x2_add(f64x2_mul(wrv, ti), f64x2_mul(wiv, tr));
+            v128_store(sre.as_mut_ptr().add(o) as *mut v128, f64x2_add(er, pr));
+            v128_store(sim.as_mut_ptr().add(o) as *mut v128, f64x2_add(ei, pi));
+        }
+        for k in chunks * 2..m {
+            let km = m - 1 - k;
+            let (ckr, cki) = (re[k], im[k]);
+            let (ccr, cci) = (re[km], -im[km]);
+            let (er, ei) = (0.5 * (ckr + ccr), 0.5 * (cki + cci));
+            let (dr, di) = (ckr - ccr, cki - cci);
+            let (tr, ti) = (0.5 * di, -0.5 * dr);
+            sre[k] = er + (wr[k] * tr - wi[k] * ti);
+            sim[k] = ei + (wr[k] * ti + wi[k] * tr);
+        }
+    }
+
     /// `out[2j] = reduce(re[j]·ur − im[j]·ui)`, `out[2j+1] = reduce(re[j]·ui + im[j]·ur)`, where
     /// `reduce(v) = round(v) mod 2^64` (the q=2^64 float→torus map: `v − round(v·2⁻⁶⁴)·2⁶⁴`, then
     /// round to i64). The untwist complex-multiply + reduce, vectorized (NEON; scalar elsewhere).
@@ -605,19 +792,93 @@ mod simd {
             unsafe { neon_untwist_reduce(re, im, ur, ui, out, m) };
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 2 {
+                unsafe { wasm_untwist_reduce::<false>(re, im, ur, ui, out, m) };
+                return;
+            }
+        }
         #[allow(unreachable_code)]
         {
             let two64 = 2.0f64.powi(64);
             let inv = 2.0f64.powi(-64);
+            // ties-even rounding: one instruction on every target (f64.nearest / roundsd /
+            // frintn), and identical to the NEON kernel's vrndnq semantics.
             let reduce = |v: f64| -> u64 {
-                let r = v - (v * inv).round() * two64;
-                r.round() as i64 as u64
+                let r = v - (v * inv).round_ties_even() * two64;
+                r.round_ties_even() as i64 as u64
             };
             for j in 0..m {
                 let cr = re[j] * ur[j] - im[j] * ui[j];
                 let ci = re[j] * ui[j] + im[j] * ur[j];
                 out[2 * j] = reduce(cr);
                 out[2 * j + 1] = reduce(ci);
+            }
+        }
+    }
+
+    /// simd128 untwist + mod-q reduce; `ADD` selects accumulate-into-out. The complex
+    /// multiply and both roundings (`f64x2_nearest`) are vector; the final f64→i64 convert
+    /// has no i64x2 instruction in baseline simd128, so it is two lane extracts.
+    #[cfg(target_arch = "wasm32")]
+    unsafe fn wasm_untwist_reduce<const ADD: bool>(
+        re: &[f64],
+        im: &[f64],
+        ur: &[f64],
+        ui: &[f64],
+        out: &mut [u64],
+        m: usize,
+    ) {
+        use core::arch::wasm32::*;
+        let two64 = f64x2_splat(2.0f64.powi(64));
+        let inv = f64x2_splat(2.0f64.powi(-64));
+        macro_rules! reduce {
+            ($v:expr) => {{
+                let q = f64x2_nearest(f64x2_mul($v, inv)); // round(v / 2^64)
+                f64x2_nearest(f64x2_sub($v, f64x2_mul(q, two64))) // v − q·2^64, to integer
+            }};
+        }
+        let (rp, ip) = (re.as_ptr(), im.as_ptr());
+        let (urp, uip) = (ur.as_ptr(), ui.as_ptr());
+        let op = out.as_mut_ptr();
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let rv = v128_load(rp.add(o) as *const v128);
+            let iv = v128_load(ip.add(o) as *const v128);
+            let urv = v128_load(urp.add(o) as *const v128);
+            let uiv = v128_load(uip.add(o) as *const v128);
+            let cr = reduce!(f64x2_sub(f64x2_mul(rv, urv), f64x2_mul(iv, uiv)));
+            let ci = reduce!(f64x2_add(f64x2_mul(rv, uiv), f64x2_mul(iv, urv)));
+            let cr0 = f64x2_extract_lane::<0>(cr) as i64 as u64;
+            let cr1 = f64x2_extract_lane::<1>(cr) as i64 as u64;
+            let ci0 = f64x2_extract_lane::<0>(ci) as i64 as u64;
+            let ci1 = f64x2_extract_lane::<1>(ci) as i64 as u64;
+            if ADD {
+                *op.add(2 * o) = (*op.add(2 * o)).wrapping_add(cr0);
+                *op.add(2 * o + 1) = (*op.add(2 * o + 1)).wrapping_add(ci0);
+                *op.add(2 * o + 2) = (*op.add(2 * o + 2)).wrapping_add(cr1);
+                *op.add(2 * o + 3) = (*op.add(2 * o + 3)).wrapping_add(ci1);
+            } else {
+                *op.add(2 * o) = cr0;
+                *op.add(2 * o + 1) = ci0;
+                *op.add(2 * o + 2) = cr1;
+                *op.add(2 * o + 3) = ci1;
+            }
+        }
+        let two64s = 2.0f64.powi(64);
+        let invs = 2.0f64.powi(-64);
+        for j in chunks * 2..m {
+            let cr = re[j] * ur[j] - im[j] * ui[j];
+            let ci = re[j] * ui[j] + im[j] * ur[j];
+            let red = |v: f64| (v - (v * invs).round_ties_even() * two64s).round_ties_even() as i64 as u64;
+            if ADD {
+                out[2 * j] = out[2 * j].wrapping_add(red(cr));
+                out[2 * j + 1] = out[2 * j + 1].wrapping_add(red(ci));
+            } else {
+                out[2 * j] = red(cr);
+                out[2 * j + 1] = red(ci);
             }
         }
     }
@@ -630,13 +891,20 @@ mod simd {
             unsafe { neon_untwist_reduce_add(re, im, ur, ui, out, m) };
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 2 {
+                unsafe { wasm_untwist_reduce::<true>(re, im, ur, ui, out, m) };
+                return;
+            }
+        }
         #[allow(unreachable_code)]
         {
             let two64 = 2.0f64.powi(64);
             let inv = 2.0f64.powi(-64);
             let reduce = |v: f64| -> u64 {
-                let r = v - (v * inv).round() * two64;
-                r.round() as i64 as u64
+                let r = v - (v * inv).round_ties_even() * two64;
+                r.round_ties_even() as i64 as u64
             };
             for j in 0..m {
                 let cr = re[j] * ur[j] - im[j] * ui[j];
@@ -689,7 +957,7 @@ mod simd {
         for j in chunks * 2..m {
             let cr = re[j] * ur[j] - im[j] * ui[j];
             let ci = re[j] * ui[j] + im[j] * ur[j];
-            let red = |v: f64| (v - (v * invs).round() * two64s).round() as i64 as u64;
+            let red = |v: f64| (v - (v * invs).round_ties_even() * two64s).round_ties_even() as i64 as u64;
             out[2 * j] = out[2 * j].wrapping_add(red(cr));
             out[2 * j + 1] = out[2 * j + 1].wrapping_add(red(ci));
         }
@@ -735,7 +1003,7 @@ mod simd {
         for j in chunks * 2..m {
             let cr = re[j] * ur[j] - im[j] * ui[j];
             let ci = re[j] * ui[j] + im[j] * ur[j];
-            let red = |v: f64| (v - (v * invs).round() * two64s).round() as i64 as u64;
+            let red = |v: f64| (v - (v * invs).round_ties_even() * two64s).round_ties_even() as i64 as u64;
             out[2 * j] = red(cr);
             out[2 * j + 1] = red(ci);
         }
@@ -755,6 +1023,13 @@ mod simd {
                 return;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m >= 8 {
+                unsafe { wasm4_h1(re, im, m, isign) };
+                return;
+            }
+        }
         #[allow(unreachable_code)]
         {
             let mut base = 0;
@@ -762,6 +1037,70 @@ mod simd {
                 quad_scalar(re, im, base, 1, 1.0, 0.0, 1.0, 0.0, isign);
                 base += 4;
             }
+        }
+    }
+
+    /// simd128 h=1 stage: two blocks per iteration. wasm has no stride-4 deinterleaving
+    /// load, so the (a,b,c,d) quads of both blocks are gathered with four `i64x2_shuffle`s
+    /// from four straight loads (and scattered back the same way) — still pure vertical
+    /// arithmetic in between, add/sub only.
+    #[cfg(target_arch = "wasm32")]
+    unsafe fn wasm4_h1(re: &mut [f64], im: &mut [f64], m: usize, isign: f64) {
+        use core::arch::wasm32::*;
+        let sign = f64x2_splat(isign);
+        let nsign = f64x2_splat(-isign);
+        // deinterleave two consecutive quads {x0..x3},{x4..x7} into a={x0,x4} b={x1,x5} …
+        #[inline(always)]
+        unsafe fn quads(p: *mut f64, base: usize) -> (v128, v128, v128, v128) {
+            let v0 = v128_load(p.add(base) as *const v128); // {x0,x1}
+            let v1 = v128_load(p.add(base + 2) as *const v128); // {x2,x3}
+            let v2 = v128_load(p.add(base + 4) as *const v128); // {x4,x5}
+            let v3 = v128_load(p.add(base + 6) as *const v128); // {x6,x7}
+            (
+                i64x2_shuffle::<0, 2>(v0, v2),
+                i64x2_shuffle::<1, 3>(v0, v2),
+                i64x2_shuffle::<0, 2>(v1, v3),
+                i64x2_shuffle::<1, 3>(v1, v3),
+            )
+        }
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let mut base = 0;
+        while base + 8 <= m {
+            let (ar, br, cr, dr) = quads(rp, base);
+            let (ai, bi, ci, di) = quads(ip, base);
+            let apr = f64x2_add(ar, br);
+            let api = f64x2_add(ai, bi);
+            let bpr = f64x2_sub(ar, br);
+            let bpi = f64x2_sub(ai, bi);
+            let cpr = f64x2_add(cr, dr);
+            let cpi = f64x2_add(ci, di);
+            let dpr = f64x2_sub(cr, dr);
+            let dpi = f64x2_sub(ci, di);
+            let fr = f64x2_mul(sign, dpi);
+            let fi = f64x2_mul(nsign, dpr);
+            let o0r = f64x2_add(apr, cpr);
+            let o1r = f64x2_add(bpr, fr);
+            let o2r = f64x2_sub(apr, cpr);
+            let o3r = f64x2_sub(bpr, fr);
+            let o0i = f64x2_add(api, cpi);
+            let o1i = f64x2_add(bpi, fi);
+            let o2i = f64x2_sub(api, cpi);
+            let o3i = f64x2_sub(bpi, fi);
+            // interleave back: {o0[0],o1[0]}, {o2[0],o3[0]}, {o0[1],o1[1]}, {o2[1],o3[1]}
+            v128_store(rp.add(base) as *mut v128, i64x2_shuffle::<0, 2>(o0r, o1r));
+            v128_store(rp.add(base + 2) as *mut v128, i64x2_shuffle::<0, 2>(o2r, o3r));
+            v128_store(rp.add(base + 4) as *mut v128, i64x2_shuffle::<1, 3>(o0r, o1r));
+            v128_store(rp.add(base + 6) as *mut v128, i64x2_shuffle::<1, 3>(o2r, o3r));
+            v128_store(ip.add(base) as *mut v128, i64x2_shuffle::<0, 2>(o0i, o1i));
+            v128_store(ip.add(base + 2) as *mut v128, i64x2_shuffle::<0, 2>(o2i, o3i));
+            v128_store(ip.add(base + 4) as *mut v128, i64x2_shuffle::<1, 3>(o0i, o1i));
+            v128_store(ip.add(base + 6) as *mut v128, i64x2_shuffle::<1, 3>(o2i, o3i));
+            base += 8;
+        }
+        while base < m {
+            quad_scalar(re, im, base, 1, 1.0, 0.0, 1.0, 0.0, isign);
+            base += 4;
         }
     }
 
@@ -848,7 +1187,84 @@ mod simd {
                 return;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if h >= 2 {
+                unsafe { wasm4(re, im, wa_re, wa_im, w0_re, w0_im, h, isign) };
+                return;
+            }
+        }
         scalar4(re, im, wa_re, wa_im, w0_re, w0_im, h, isign);
+    }
+
+    /// simd128 fused radix-4 butterfly (two `j` lanes per iteration) for the scored wasm
+    /// build — the same shape as the NEON kernel with mul+add in place of fused FMA.
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn wasm4(
+        re: &mut [f64],
+        im: &mut [f64],
+        wa_re: &[f64],
+        wa_im: &[f64],
+        w0_re: &[f64],
+        w0_im: &[f64],
+        h: usize,
+        isign: f64,
+    ) {
+        use core::arch::wasm32::*;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let sign = f64x2_splat(isign);
+        let nsign = f64x2_splat(-isign);
+        let chunks = h / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let (o0, o1, o2, o3) = (o, o + h, o + 2 * h, o + 3 * h);
+            let war = v128_load(wa_re.as_ptr().add(o) as *const v128);
+            let wai = v128_load(wa_im.as_ptr().add(o) as *const v128);
+            let w0r = v128_load(w0_re.as_ptr().add(o) as *const v128);
+            let w0i = v128_load(w0_im.as_ptr().add(o) as *const v128);
+            let ar = v128_load(rp.add(o0) as *const v128);
+            let ai = v128_load(ip.add(o0) as *const v128);
+            let br = v128_load(rp.add(o1) as *const v128);
+            let bi = v128_load(ip.add(o1) as *const v128);
+            let cr = v128_load(rp.add(o2) as *const v128);
+            let ci = v128_load(ip.add(o2) as *const v128);
+            let dr = v128_load(rp.add(o3) as *const v128);
+            let di = v128_load(ip.add(o3) as *const v128);
+            // wa·b, wa·d
+            let wbr = f64x2_sub(f64x2_mul(br, war), f64x2_mul(bi, wai));
+            let wbi = f64x2_add(f64x2_mul(br, wai), f64x2_mul(bi, war));
+            let wdr = f64x2_sub(f64x2_mul(dr, war), f64x2_mul(di, wai));
+            let wdi = f64x2_add(f64x2_mul(dr, wai), f64x2_mul(di, war));
+            let apr = f64x2_add(ar, wbr);
+            let api = f64x2_add(ai, wbi);
+            let bpr = f64x2_sub(ar, wbr);
+            let bpi = f64x2_sub(ai, wbi);
+            let cpr = f64x2_add(cr, wdr);
+            let cpi = f64x2_add(ci, wdi);
+            let dpr = f64x2_sub(cr, wdr);
+            let dpi = f64x2_sub(ci, wdi);
+            // e = w0·c'
+            let er = f64x2_sub(f64x2_mul(cpr, w0r), f64x2_mul(cpi, w0i));
+            let ei = f64x2_add(f64x2_mul(cpr, w0i), f64x2_mul(cpi, w0r));
+            // g = w0·d' ; f = (isign·g.im, −isign·g.re)
+            let gr = f64x2_sub(f64x2_mul(dpr, w0r), f64x2_mul(dpi, w0i));
+            let gi = f64x2_add(f64x2_mul(dpr, w0i), f64x2_mul(dpi, w0r));
+            let fr = f64x2_mul(sign, gi);
+            let fi = f64x2_mul(nsign, gr);
+            v128_store(rp.add(o0) as *mut v128, f64x2_add(apr, er));
+            v128_store(ip.add(o0) as *mut v128, f64x2_add(api, ei));
+            v128_store(rp.add(o2) as *mut v128, f64x2_sub(apr, er));
+            v128_store(ip.add(o2) as *mut v128, f64x2_sub(api, ei));
+            v128_store(rp.add(o1) as *mut v128, f64x2_add(bpr, fr));
+            v128_store(ip.add(o1) as *mut v128, f64x2_add(bpi, fi));
+            v128_store(rp.add(o3) as *mut v128, f64x2_sub(bpr, fr));
+            v128_store(ip.add(o3) as *mut v128, f64x2_sub(bpi, fi));
+        }
+        for j in chunks * 2..h {
+            quad_scalar(re, im, j, h, wa_re[j], wa_im[j], w0_re[j], w0_im[j], isign);
+        }
     }
 
     #[inline]
@@ -1055,7 +1471,48 @@ mod simd {
     pub fn butterfly2(re: &mut [f64], im: &mut [f64], wr: &[f64], wi: &[f64], half: usize) {
         let (lo_re, hi_re) = re.split_at_mut(half);
         let (lo_im, hi_im) = im.split_at_mut(half);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if half >= 2 {
+                unsafe { wasm2(lo_re, hi_re, lo_im, hi_im, wr, wi, half) };
+                return;
+            }
+        }
+        #[allow(unreachable_code)]
         for j in 0..half {
+            let (wrj, wij) = (wr[j], wi[j]);
+            let (xr, xi) = (hi_re[j], hi_im[j]);
+            let br = xr * wrj - xi * wij;
+            let bi = xr * wij + xi * wrj;
+            let (ar, ai) = (lo_re[j], lo_im[j]);
+            lo_re[j] = ar + br;
+            lo_im[j] = ai + bi;
+            hi_re[j] = ar - br;
+            hi_im[j] = ai - bi;
+        }
+    }
+
+    /// simd128 radix-2 stage, two `j` lanes per iteration.
+    #[cfg(target_arch = "wasm32")]
+    unsafe fn wasm2(lo_re: &mut [f64], hi_re: &mut [f64], lo_im: &mut [f64], hi_im: &mut [f64], wr: &[f64], wi: &[f64], half: usize) {
+        use core::arch::wasm32::*;
+        let chunks = half / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let wrv = v128_load(wr.as_ptr().add(o) as *const v128);
+            let wiv = v128_load(wi.as_ptr().add(o) as *const v128);
+            let xr = v128_load(hi_re.as_ptr().add(o) as *const v128);
+            let xi = v128_load(hi_im.as_ptr().add(o) as *const v128);
+            let br = f64x2_sub(f64x2_mul(xr, wrv), f64x2_mul(xi, wiv));
+            let bi = f64x2_add(f64x2_mul(xr, wiv), f64x2_mul(xi, wrv));
+            let ar = v128_load(lo_re.as_ptr().add(o) as *const v128);
+            let ai = v128_load(lo_im.as_ptr().add(o) as *const v128);
+            v128_store(lo_re.as_mut_ptr().add(o) as *mut v128, f64x2_add(ar, br));
+            v128_store(lo_im.as_mut_ptr().add(o) as *mut v128, f64x2_add(ai, bi));
+            v128_store(hi_re.as_mut_ptr().add(o) as *mut v128, f64x2_sub(ar, br));
+            v128_store(hi_im.as_mut_ptr().add(o) as *mut v128, f64x2_sub(ai, bi));
+        }
+        for j in chunks * 2..half {
             let (wrj, wij) = (wr[j], wi[j]);
             let (xr, xi) = (hi_re[j], hi_im[j]);
             let br = xr * wrj - xi * wij;
