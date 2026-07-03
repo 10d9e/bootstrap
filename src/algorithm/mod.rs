@@ -22,7 +22,7 @@
 pub mod fft; // pub so out-of-crate gas profiling can meter individual kernels
 
 use crate::harness::{Lut, Lwe, Params, Rng, SecretKey};
-use fft::{fma, Fourier, NegacyclicFft};
+use fft::{fma, fma_rows, Fourier, NegacyclicFft};
 
 // ---------------------------------------------------------------------------
 // Internal ciphertext types
@@ -328,10 +328,8 @@ fn cmux_assign(
         }
         for j in 0..l {
             fft.forward_signed_into(&ws.digits[j], &mut ws.spec);
-            let row = &ggsw.rows[i * l + j];
-            for oc in 0..kp1 {
-                fma(&mut ws.acc[oc], &ws.spec, &row[oc]);
-            }
+            // fused MAC: one pass loading each spectrum element once for all k+1 rows
+            fma_rows(&mut ws.acc, &ws.spec, &ggsw.rows[i * l + j]);
         }
     }
     for oc in 0..kp1 {
