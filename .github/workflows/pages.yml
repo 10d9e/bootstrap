@@ -32,7 +32,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      # For workflow_run triggers the default checkout is the *triggering* workflow's
+      # head SHA — which predates the ledger commit Scorekeeper pushes at its end (and
+      # that push can't re-trigger `push` workflows: GITHUB_TOKEN pushes don't chain,
+      # plus [skip ci]). Pin to main so the deploy always includes the freshest entry.
       - uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Build leaderboard data
         env:
