@@ -340,14 +340,16 @@ fn cmux_assign(
             let shift = 64 - baselog;
             for i in 0..7 {
                 decompose_rot_diff(acc.comp(i), r, offset, shift, mask, half, &mut ws.digits[0]);
-                fft.forward_signed_into(&ws.digits[0], &mut ws.spec);
-                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts.
+                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts. The
+                // forward FFT is fused with the row MAC — the digit spectrum never
+                // materializes; i=0 overwrites the accumulators (no zeroing pass).
                 unsafe {
+                    let digits: &[i64; 256] = &*(ws.digits[0].as_ptr() as *const [i64; 256]);
                     let rows = ggsw.rows.as_ptr().add(i * 7 * 256);
                     if i == 0 {
-                        fft_gen::mac7_first128(ws.spec.as_ptr(), rows, ws.acc.as_mut_ptr());
+                        fft_gen::fwd_mac7_first128(digits, rows, ws.acc.as_mut_ptr());
                     } else {
-                        fft_gen::mac7_add128(ws.spec.as_ptr(), rows, ws.acc.as_mut_ptr());
+                        fft_gen::fwd_mac7_add128(digits, rows, ws.acc.as_mut_ptr());
                     }
                 }
             }
