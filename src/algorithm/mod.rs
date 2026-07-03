@@ -20,6 +20,8 @@
 //! key-switch — over an approximate f64 complex-FFT negacyclic multiplier ([`fft`]).
 
 pub mod fft; // pub so out-of-crate gas profiling can meter individual kernels
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod fft_gen; // generated fully-unrolled M=128 kernels (see fftgen.py)
 
 use crate::harness::{Lut, Lwe, Params, Rng, SecretKey};
 use fft::{fma, fma_rows, Fourier, NegacyclicFft};

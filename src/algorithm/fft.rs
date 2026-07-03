@@ -267,6 +267,16 @@ impl NegacyclicFft {
     pub fn forward_signed_into(&self, coeffs: &[i64], spec_out: &mut [f64]) {
         let mut sc = self.scratch.borrow_mut();
         let Scratch { re, im } = &mut *sc;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.m == 128 && coeffs.len() == 256 && spec_out.len() == 256 {
+                // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
+                unsafe {
+                    super::fft_gen::fwd128(coeffs.as_ptr(), re.as_mut_ptr(), im.as_mut_ptr(), spec_out.as_mut_ptr());
+                }
+                return;
+            }
+        }
         simd::twist_pack(coeffs, &self.twist_re, &self.twist_im, &self.bitrev, re, im, self.m);
         self.stages(re, im, true);
         self.untangle_forward(re, im, spec_out);
@@ -299,6 +309,16 @@ impl NegacyclicFft {
         let m = self.m;
         let mut sc = self.scratch.borrow_mut();
         let Scratch { re, im } = &mut *sc;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if m == 128 && spec.len() == 256 && out.len() == 256 {
+                // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
+                unsafe {
+                    super::fft_gen::inv_add128(spec.as_ptr(), re.as_mut_ptr(), im.as_mut_ptr(), out.as_mut_ptr());
+                }
+                return;
+            }
+        }
         let (sre, sim) = spec.split_at(m);
         simd::omega_manip(sre, sim, &self.oih_re, &self.oih_im, &self.bitrev, re, im, m);
         self.stages(re, im, false);
