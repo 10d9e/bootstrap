@@ -352,26 +352,68 @@ fn decompose_rot_diff(
     dst: &mut [i64],
 ) {
     let n = src.len();
-    let digit = |rot: u64, c: u64| -> i64 {
-        (((rot.wrapping_sub(c).wrapping_add(offset) >> shift) & mask) as i64) - half
-    };
     if r < n {
         // rot[j] = −src[n−r+j] for j<r ; src[j−r] for j≥r
-        for j in 0..r {
-            dst[j] = digit(src[n - r + j].wrapping_neg(), src[j]);
-        }
-        for j in r..n {
-            dst[j] = digit(src[j - r], src[j]);
-        }
+        decomp_region::<true>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
+        decomp_region::<false>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
     } else {
         let r = r - n;
         // rot[j] = src[n−r'+j] for j<r' ; −src[j−r'] for j≥r'
-        for j in 0..r {
-            dst[j] = digit(src[n - r + j], src[j]);
+        decomp_region::<false>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
+        decomp_region::<true>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
+    }
+}
+
+/// One contiguous region of the rotated-diff digit extraction:
+/// `dst[i] = ((±rot[i] − c[i] + offset) >> shift & mask) − half` (`NEG` selects the sign
+/// of the wrapped-around rotation region). Pure elementwise u64 ops — two `i64x2` lanes
+/// per iteration in the scored build, scalar elsewhere.
+#[inline]
+fn decomp_region<const NEG: bool>(
+    rot: &[u64],
+    c: &[u64],
+    dst: &mut [i64],
+    offset: u64,
+    shift: u32,
+    mask: u64,
+    half: i64,
+) {
+    let len = dst.len();
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the crate is always built with +simd128; all slices have length ≥ len.
+        unsafe {
+            use core::arch::wasm32::*;
+            let rp = rot.as_ptr();
+            let cp = c.as_ptr();
+            let dp = dst.as_mut_ptr();
+            let offv = i64x2_splat(offset as i64);
+            let maskv = i64x2_splat(mask as i64);
+            let halfv = i64x2_splat(half);
+            let chunks = len / 2;
+            for k in 0..chunks {
+                let o = k * 2;
+                let mut rv = v128_load(rp.add(o) as *const v128);
+                if NEG {
+                    rv = i64x2_neg(rv);
+                }
+                let cv = v128_load(cp.add(o) as *const v128);
+                let t = i64x2_add(i64x2_sub(rv, cv), offv);
+                let t = u64x2_shr(t, shift);
+                let t = i64x2_sub(v128_and(t, maskv), halfv);
+                v128_store(dp.add(o) as *mut v128, t);
+            }
+            for i in chunks * 2..len {
+                let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
+                dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
+            }
         }
-        for j in r..n {
-            dst[j] = digit(src[j - r].wrapping_neg(), src[j]);
-        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for i in 0..len {
+        let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
+        dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
     }
 }
 
