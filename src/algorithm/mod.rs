@@ -292,13 +292,20 @@ fn ggsw_encrypt_scalar(
 // Bootstrap (timed)
 // ---------------------------------------------------------------------------
 
-/// Allocation-free external product `GGSW(μ) ⊡ glwe_in → out` in the Fourier domain.
-fn external_product_into(
+/// One fused CMux step: `acc ← acc + GGSW(μ) ⊡ (X^r·acc − acc)`, entirely in-place.
+///
+/// The rotate → subtract → decompose chain is a single pass: the gadget digits of
+/// `(X^r·acc)[j] − acc[j]` are computed on the fly from two contiguous reads of each
+/// component (the negacyclic rotation is two shifted regions, one negated), so the
+/// `rotated` / `diff` temporaries never materialize. On the way out, the inverse FFT
+/// accumulates directly into `acc` (see `inverse_add_into`), eliminating the `prod`
+/// buffer and its read-modify-write pass.
+fn cmux_assign(
     p: &Params,
     fft: &NegacyclicFft,
     ggsw: &GgswFourier,
-    glwe_in: &Glwe,
-    out: &mut Glwe,
+    acc: &mut Glwe,
+    r: usize,
     ws: &mut FftWs,
 ) {
     let kp1 = p.k + 1;
@@ -312,53 +319,61 @@ fn external_product_into(
     let half = (base >> 1) as i64;
     let offset = ws.offset;
     for i in 0..kp1 {
-        let comp = glwe_in.comp(i);
-        // Branchless gadget decomposition (offset trick): one vectorizable pass per level,
-        // digit = ((c+offset) >> shift & mask) − B/2. No carry chain, no data-dependent branch.
+        let comp = acc.comp(i);
+        // Branchless gadget decomposition (offset trick) of the rotated difference:
+        // digit = (((X^r·c)[j] − c[j] + offset) >> shift & mask) − B/2, no temporaries.
         for lev in 0..l {
             let shift = 64 - (lev as u32 + 1) * baselog;
-            let dst = &mut ws.digits[lev];
-            for (ci, &c) in comp.iter().enumerate() {
-                dst[ci] = (((c.wrapping_add(offset) >> shift) & mask) as i64) - half;
-            }
+            decompose_rot_diff(comp, r, offset, shift, mask, half, &mut ws.digits[lev]);
         }
-        for j in 0..p.pbs_l {
+        for j in 0..l {
             fft.forward_signed_into(&ws.digits[j], &mut ws.spec);
-            let row = &ggsw.rows[i * p.pbs_l + j];
+            let row = &ggsw.rows[i * l + j];
             for oc in 0..kp1 {
                 fma(&mut ws.acc[oc], &ws.spec, &row[oc]);
             }
         }
     }
     for oc in 0..kp1 {
-        fft.inverse_into(&ws.acc[oc], out.comp_mut(oc));
+        fft.inverse_add_into(&ws.acc[oc], acc.comp_mut(oc));
     }
 }
 
-/// `dst = X^r · src` (negacyclic monomial rotation of every component).
-fn glwe_mul_monomial_into(src: &Glwe, r: usize, dst: &mut Glwe) {
-    for c in 0..src.mask.len() {
-        mul_monomial_into(&src.mask[c], r, &mut dst.mask[c]);
-    }
-    mul_monomial_into(&src.body, r, &mut dst.body);
-}
-
-/// Allocation-free `dst = X^r * src mod (X^N+1)`, as two contiguous regions (`copy_from_slice`
-/// + a negation loop — both vectorize), instead of branchy scattered writes.
-fn mul_monomial_into(src: &[u64], r: usize, dst: &mut [u64]) {
+/// Gadget digits (one level) of `X^r·src − src` without materializing either intermediate:
+/// the negacyclic rotation splits into two contiguous regions (`X^{n+r'} = −X^{r'}`), each a
+/// straight vectorizable loop over `src`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn decompose_rot_diff(
+    src: &[u64],
+    r: usize,
+    offset: u64,
+    shift: u32,
+    mask: u64,
+    half: i64,
+    dst: &mut [i64],
+) {
     let n = src.len();
-    let r = r % (2 * n);
+    let digit = |rot: u64, c: u64| -> i64 {
+        (((rot.wrapping_sub(c).wrapping_add(offset) >> shift) & mask) as i64) - half
+    };
     if r < n {
-        dst[r..].copy_from_slice(&src[..n - r]);
-        for i in 0..r {
-            dst[i] = src[n - r + i].wrapping_neg();
+        // rot[j] = −src[n−r+j] for j<r ; src[j−r] for j≥r
+        for j in 0..r {
+            dst[j] = digit(src[n - r + j].wrapping_neg(), src[j]);
+        }
+        for j in r..n {
+            dst[j] = digit(src[j - r], src[j]);
         }
     } else {
-        let r = r - n; // X^{n+r'} = −X^{r'}
-        for i in 0..n - r {
-            dst[r + i] = src[i].wrapping_neg();
+        let r = r - n;
+        // rot[j] = src[n−r'+j] for j<r' ; −src[j−r'] for j≥r'
+        for j in 0..r {
+            dst[j] = digit(src[n - r + j], src[j]);
         }
-        dst[..r].copy_from_slice(&src[n - r..]);
+        for j in r..n {
+            dst[j] = digit(src[j - r].wrapping_neg(), src[j]);
+        }
     }
 }
 
@@ -424,32 +439,14 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     let b_tilde = mod_switch(ct.b, log2_2n);
     let mut acc = Glwe::trivial(p.k, mul_monomial(&test, 2 * n - b_tilde));
 
-    // 2. Blind rotation: n CMux external products, reusing scratch buffers.
+    // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
-    let mut rotated = Glwe::trivial(p.k, vec![0u64; n]);
-    let mut diff = Glwe::trivial(p.k, vec![0u64; n]);
-    let mut prod = Glwe::trivial(p.k, vec![0u64; n]);
     for i in 0..p.n {
         let a_tilde = mod_switch(ct.a[i], log2_2n);
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        glwe_mul_monomial_into(&acc, a_tilde, &mut rotated);
-        for c in 0..p.k + 1 {
-            for (d, (r, a)) in diff
-                .comp_mut(c)
-                .iter_mut()
-                .zip(rotated.comp(c).iter().zip(acc.comp(c)))
-            {
-                *d = r.wrapping_sub(*a);
-            }
-        }
-        external_product_into(p, fft, &sk.bsk[i], &diff, &mut prod, &mut ws);
-        for c in 0..p.k + 1 {
-            for (a, pr) in acc.comp_mut(c).iter_mut().zip(prod.comp(c)) {
-                *a = a.wrapping_add(*pr);
-            }
-        }
+        cmux_assign(p, fft, &sk.bsk[i], &mut acc, a_tilde, &mut ws);
     }
 
     // 3. Sample-extract the constant term, then key-switch back to the input key.
