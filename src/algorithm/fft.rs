@@ -346,6 +346,139 @@ pub fn fma(acc: &mut [f64], a: &[f64], b: &[f64]) {
     }
 }
 
+/// Fused multi-row MAC: `accs[oc] += spec · rows[oc]` for every row, in one pass — each
+/// spectrum element is loaded once for all `k+1` rows instead of once per row (the MAC is
+/// called `(k+1)·ℓ` times per CMux with `k+1` rows each, so the spectrum reloads dominate
+/// the separate-call form). Dispatches like [`fma`].
+pub fn fma_rows(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier]) {
+    let m = spec.len() / 2;
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the crate is always built with +simd128 (.cargo/config.toml).
+        unsafe { fma_rows_wasm(accs, spec, rows, m) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe { fma_rows_neon(accs, spec, rows, m) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (acc, row) in accs.iter_mut().zip(rows) {
+        fma(acc, spec, row);
+    }
+}
+
+/// simd128 fused multi-row MAC, monomorphized over the row count so the row/acc base
+/// pointers live in locals and the inner row loop fully unrolls (a dynamic inner loop
+/// re-derefs the `Vec` headers per element pair, which costs more than it saves).
+#[cfg(target_arch = "wasm32")]
+unsafe fn fma_rows_wasm(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
+    match rows.len() {
+        7 => fma_rows_wasm_n::<7>(accs, spec, rows, m),
+        5 => fma_rows_wasm_n::<5>(accs, spec, rows, m),
+        _ => {
+            for (acc, row) in accs.iter_mut().zip(rows) {
+                fma(acc, spec, row);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+unsafe fn fma_rows_wasm_n<const NR: usize>(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
+    use core::arch::wasm32::*;
+    let sp = spec.as_ptr();
+    let mut rp = [core::ptr::null::<f64>(); NR];
+    let mut ap = [core::ptr::null_mut::<f64>(); NR];
+    for r in 0..NR {
+        rp[r] = rows.get_unchecked(r).as_ptr();
+        ap[r] = accs.get_unchecked_mut(r).as_mut_ptr();
+    }
+    for c in 0..m / 2 {
+        let o = c * 2;
+        let xrv = v128_load(sp.add(o) as *const v128);
+        let xiv = v128_load(sp.add(m + o) as *const v128);
+        for r in 0..NR {
+            let row = rp[r];
+            let acc = ap[r];
+            let yrv = v128_load(row.add(o) as *const v128);
+            let yiv = v128_load(row.add(m + o) as *const v128);
+            let mut accr = v128_load(acc.add(o) as *const v128);
+            accr = f64x2_add(accr, f64x2_mul(xrv, yrv));
+            accr = f64x2_sub(accr, f64x2_mul(xiv, yiv));
+            v128_store(acc.add(o) as *mut v128, accr);
+            let mut acci = v128_load(acc.add(m + o) as *const v128);
+            acci = f64x2_add(acci, f64x2_mul(xrv, yiv));
+            acci = f64x2_add(acci, f64x2_mul(xiv, yrv));
+            v128_store(acc.add(m + o) as *mut v128, acci);
+        }
+    }
+    if m % 2 == 1 {
+        let j = m - 1;
+        for r in 0..NR {
+            let (row, acc) = (rp[r], ap[r]);
+            *acc.add(j) += *row.add(j) * *sp.add(j) - *sp.add(m + j) * *row.add(m + j);
+            *acc.add(m + j) += *sp.add(j) * *row.add(m + j) + *sp.add(m + j) * *row.add(j);
+        }
+    }
+}
+
+/// NEON fused multi-row MAC (keeps the native wall-clock cross-check at parity).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fma_rows_neon(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
+    match rows.len() {
+        7 => fma_rows_neon_n::<7>(accs, spec, rows, m),
+        5 => fma_rows_neon_n::<5>(accs, spec, rows, m),
+        _ => {
+            for (acc, row) in accs.iter_mut().zip(rows) {
+                fma(acc, spec, row);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fma_rows_neon_n<const NR: usize>(accs: &mut [Vec<f64>], spec: &[f64], rows: &[Fourier], m: usize) {
+    use std::arch::aarch64::*;
+    let sp = spec.as_ptr();
+    let mut rp = [core::ptr::null::<f64>(); NR];
+    let mut ap = [core::ptr::null_mut::<f64>(); NR];
+    for r in 0..NR {
+        rp[r] = rows.get_unchecked(r).as_ptr();
+        ap[r] = accs.get_unchecked_mut(r).as_mut_ptr();
+    }
+    for c in 0..m / 2 {
+        let o = c * 2;
+        let xrv = vld1q_f64(sp.add(o));
+        let xiv = vld1q_f64(sp.add(m + o));
+        for r in 0..NR {
+            let (row, acc) = (rp[r], ap[r]);
+            let yrv = vld1q_f64(row.add(o));
+            let yiv = vld1q_f64(row.add(m + o));
+            let mut accr = vld1q_f64(acc.add(o));
+            accr = vfmaq_f64(accr, xrv, yrv);
+            accr = vfmsq_f64(accr, xiv, yiv);
+            vst1q_f64(acc.add(o), accr);
+            let mut acci = vld1q_f64(acc.add(m + o));
+            acci = vfmaq_f64(acci, xrv, yiv);
+            acci = vfmaq_f64(acci, xiv, yrv);
+            vst1q_f64(acc.add(m + o), acci);
+        }
+    }
+    if m % 2 == 1 {
+        let j = m - 1;
+        for r in 0..NR {
+            let (row, acc) = (rp[r], ap[r]);
+            *acc.add(j) += *row.add(j) * *sp.add(j) - *sp.add(m + j) * *row.add(m + j);
+            *acc.add(m + j) += *sp.add(j) * *row.add(m + j) + *sp.add(m + j) * *row.add(j);
+        }
+    }
+}
+
 /// simd128 MAC for the **scored wasm build** (no fused multiply-add in baseline simd128,
 /// so `acc ± x·y` is an explicit mul then add/sub — deterministic on every engine, unlike
 /// relaxed-simd).
