@@ -400,14 +400,49 @@ fn key_switch(p: &Params, ksk: &[Vec<Lwe>], ct: &Lwe) -> Lwe {
         let digits = decompose(*aj, p.ks_l, p.ks_baselog);
         for lev in 0..p.ks_l {
             let d = digits[lev];
+            if d == 0 {
+                continue; // ≈1/B of digits contribute nothing — skip the whole row
+            }
             let row = &ksk[j][lev];
             b = b.wrapping_sub((d as u64).wrapping_mul(row.b));
-            for (ai, ri) in a.iter_mut().zip(&row.a) {
-                *ai = ai.wrapping_sub((d as u64).wrapping_mul(*ri));
-            }
+            ks_row_mac(&mut a, &row.a, d as u64);
         }
     }
     Lwe { a, b }
+}
+
+/// `a[i] -= d·r[i]` (wrapping) over the key-switch row — the harness-side hot integer
+/// loop (`kN·ℓ_ks` rows of length `n`). simd128 has a native `i64x2.mul`, so the scored
+/// build does it two lanes at a time; other targets keep the scalar form (on aarch64
+/// there is no 64-bit NEON multiply and the scalar pipes are already optimal).
+#[inline]
+fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the crate is always built with +simd128.
+        unsafe {
+            use core::arch::wasm32::*;
+            let n = a.len().min(r.len());
+            let ap = a.as_mut_ptr();
+            let rp = r.as_ptr();
+            let dv = i64x2_splat(d as i64);
+            let chunks = n / 2;
+            for c in 0..chunks {
+                let o = c * 2;
+                let rv = v128_load(rp.add(o) as *const v128);
+                let av = v128_load(ap.add(o) as *const v128);
+                v128_store(ap.add(o) as *mut v128, i64x2_sub(av, i64x2_mul(rv, dv)));
+            }
+            for i in chunks * 2..n {
+                a[i] = a[i].wrapping_sub(d.wrapping_mul(r[i]));
+            }
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    for (ai, ri) in a.iter_mut().zip(r) {
+        *ai = ai.wrapping_sub(d.wrapping_mul(*ri));
+    }
 }
 
 /// Build the accumulator test polynomial encoding LUT `f` (half-box centered, redundant).
