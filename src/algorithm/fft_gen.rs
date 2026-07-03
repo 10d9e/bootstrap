@@ -11,7 +11,13 @@ use core::arch::wasm32::*;
 /// Forward transform of gadget digits: twist-pack (magic i64→f64, |x|<2^51),
 /// DIT stages, negacyclic untangle into split-format `spec` (length 2M).
 /// SAFETY: coeffs has 256 i64; re/im have 128 f64; spec has 256 f64; +simd128.
-pub unsafe fn fwd128(coeffs: *const i64, re: *mut f64, im: *mut f64, spec: *mut f64) {
+pub unsafe fn fwd128(coeffs: &[i64; 256], spec: &mut [f64; 256]) {
+    let mut re_buf = [0.0f64; 128];
+    let mut im_buf = [0.0f64; 128];
+    let re = re_buf.as_mut_ptr();
+    let im = im_buf.as_mut_ptr();
+    let coeffs = coeffs.as_ptr();
+    let spec = spec.as_mut_ptr();
     let magic_i = i64x2_splat(0x4338_0000_0000_0000);
     let magic_f = f64x2_splat(6755399441055744.0f64);
     let v1 = v128_load(coeffs.add(0) as *const v128);
@@ -5188,7 +5194,13 @@ pub unsafe fn fwd128(coeffs: *const i64, re: *mut f64, im: *mut f64, spec: *mut 
 /// `out[j] += round(coeff_j)` (wrapping). omega-manip, inverse DIT stages,
 /// untwist + mod-2^64 reduce (ties-even, matching f64x2_nearest).
 /// SAFETY: spec has 256 f64; re/im have 128 f64; out has 256 u64; +simd128.
-pub unsafe fn inv_add128(spec: *const f64, re: *mut f64, im: *mut f64, out: *mut u64) {
+pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [u64; 256]) {
+    let mut re_buf = [0.0f64; 128];
+    let mut im_buf = [0.0f64; 128];
+    let re = re_buf.as_mut_ptr();
+    let im = im_buf.as_mut_ptr();
+    let spec = spec.as_ptr();
+    let out = out.as_mut_ptr();
     let v1 = v128_load(spec.add(0) as *const v128);
     let v2 = v128_load(spec.add(128) as *const v128);
     let v3 = v128_load(spec.add(126) as *const v128);
