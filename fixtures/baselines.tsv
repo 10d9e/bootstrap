@@ -9,3 +9,4 @@ nfloor	1176291817	entry 0005 — n=680 security floor (gas re-based)
 ell1_deep_sigma	885387922	entry 0006 — ℓ=1 gadget via deep-σ GLWE, k=6/N=256 (gas re-based)
 fused_cmux	840327182	entry 0007 — fused CMux glue (gas re-based)
 h1_stage	777889231	entry 0008 — twiddle-free h=1 radix-4 stage (official gas harness)
+record_0009	438987321	entry 0009 by @10d9e

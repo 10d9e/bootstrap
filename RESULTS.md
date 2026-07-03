@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 777889231** (@10d9e, entry 0008 — boolean, twiddle-free h=1 radix-4 stage kernel)
+**Current record: 438987321** (@10d9e, entry 0009)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -35,3 +35,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0006 | 2026-07-03 | @10d9e | 885387922 | **boolean** | `3da4ad0` | [0006](history/entries/0006--10d9e.md) | **ℓ=1 gadget via deep-σ GLWE** (k=6, N=256, D=1536) — 25% fewer transforms/MACs (gas re-based) |
 | 0007 | 2026-07-03 | @10d9e | 840327182 | **boolean** | `89016e6` | [0007](history/entries/0007--10d9e.md) | fused CMux glue: in-place rotate−diff−decompose + accumulate-on-inverse (gas re-based) |
 | 0008 | 2026-07-03 | @10d9e | 777889231 | **boolean** | `08a0c82` | [0008](history/entries/0008--10d9e.md) | twiddle-free h=1 radix-4 stage kernel (stride-4 SIMD; official gas harness) |
+| 0009 | 2026-07-03 | @10d9e | 438987321 | -338901910 (new record) | `1476bb2` | [0009](history/entries/0009--10d9e.md) | Port the SIMD kernels to core::arch::wasm32 simd128 (−43.6% gas) The scored bu… |
