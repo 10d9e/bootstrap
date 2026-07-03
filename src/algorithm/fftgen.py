@@ -283,3 +283,23 @@ def emit_mac7(first):
 
 emit_mac7(first=True)
 emit_mac7(first=False)
+
+# ---- ks_mac600: straight-line key-switch row MAC for n=600 ----
+# a[i] -= d·r[i] (wrapping, u64), 300 i64x2 pairs, literal offsets.
+def emit_ksmac(n):
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Straight-line key-switch row MAC for n={n}: `a[i] -= d·r[i]` (wrapping),")
+    emit(f"/// two lanes per step, every offset literal.")
+    emit(f"/// SAFETY: a and r have {n} u64; +simd128.")
+    emit(f"pub unsafe fn ks_mac{n}(a: *mut u64, r: *const u64, d: u64) {{")
+    emit(f"    let dv = i64x2_splat(d as i64);")
+    for o in range(0, n, 2):
+        rv = v(); emit(f"    let {rv} = v128_load(r.add({o}) as *const v128);")
+        av = v(); emit(f"    let {av} = v128_load(a.add({o}) as *const v128);")
+        emit(f"    v128_store(a.add({o}) as *mut v128, i64x2_sub({av}, i64x2_mul({rv}, dv)));")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
+emit_ksmac(600)
