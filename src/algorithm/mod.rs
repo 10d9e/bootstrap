@@ -106,6 +106,7 @@ struct FftWs {
     digits: Vec<Vec<f64>>, // pbs_l × N (gadget digits, integral values carried as f64)
     diff: Vec<u64>,        // N (generic-path rotated-diff scratch)
     spec: Vec<f64>,        // 2·(N/2)
+    specs: Vec<f64>,       // flattened (k+1) × 2·(N/2) digit spectra (mega-MAC input)
     acc: Vec<f64>,         // flattened (k+1) × 2·(N/2)
     offset: u64,           // branchless-decomposition rounding bias (generic path)
 }
@@ -121,6 +122,7 @@ impl FftWs {
             digits: vec![vec![0.0f64; p.poly]; p.pbs_l],
             diff: vec![0u64; p.poly],
             spec: vec![0.0; 2 * m],
+            specs: vec![0.0; (p.k + 1) * 2 * m],
             acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
         }
@@ -373,18 +375,19 @@ fn cmux_assign(
         if kp1 == 7 && l == 1 && m2 == 256 {
             for i in 0..7 {
                 decompose_rot_diff(acc.comp(i), r, base_f, &mut ws.digits[0]);
-                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts. The
-                // forward FFT is fused with the row MAC — the digit spectrum never
-                // materializes; i=0 overwrites the accumulators (no zeroing pass).
+                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts.
                 unsafe {
                     let digits: &[f64; 256] = &*(ws.digits[0].as_ptr() as *const [f64; 256]);
-                    let rows = ggsw.rows.as_ptr().add(i * 7 * 256);
-                    if i == 0 {
-                        fft_gen::fwd_mac7_first128(digits, rows, ws.acc.as_mut_ptr());
-                    } else {
-                        fft_gen::fwd_mac7_add128(digits, rows, ws.acc.as_mut_ptr());
-                    }
+                    let sp: &mut [f64; 256] =
+                        &mut *(ws.specs.as_mut_ptr().add(i * 256) as *mut [f64; 256]);
+                    fft_gen::fwd128(digits, sp);
                 }
+            }
+            // One MAC pass over all 49 (spectrum, row) pairs per bin: the 7 output
+            // accumulators live in registers, so acc memory round-trips vanish.
+            // SAFETY: specs/acc are 7×256; rows are 49×256 (shapes fixed above).
+            unsafe {
+                fft_gen::mac7x7_128(ws.specs.as_ptr(), ggsw.rows.as_ptr(), ws.acc.as_mut_ptr());
             }
             for oc in 0..7 {
                 fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.comp_mut(oc));

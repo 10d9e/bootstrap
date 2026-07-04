@@ -315,6 +315,46 @@ def emit_inv():
     print("\n".join(lines))
     print()
 
+def emit_megamac(kp1):
+    """One MAC pass per spectral bin-pair for the whole CMux: loads the 7 digit spectra
+    once per bin, keeps all (k+1) output accumulators in SSA registers, so accumulator
+    memory round-trips vanish. `specs` is kp1×2M flattened (component-major), `rows` the
+    flat GGSW [(i·kp1+oc)·2M], `accs` kp1×2M flattened — all literal offsets inside the
+    k-loop body."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused {kp1}×{kp1} spectral MAC for one CMux: per bin-pair, {kp1} spectrum loads feed")
+    emit(f"/// all {kp1} output columns with accumulators in registers (no acc load/store).")
+    emit(f"/// SAFETY: specs/accs {kp1}×256 f64 flattened; rows {kp1}·{kp1}×256 f64; +simd128.")
+    emit(f"pub unsafe fn mac{kp1}x{kp1}_128(specs: *const f64, rows: *const f64, accs: *mut f64) {{")
+    for k in range(64):
+        ko = k * 2
+        svars = []
+        for i in range(kp1):
+            sr = v(); emit(f"    let {sr} = v128_load(specs.add({i * 256 + ko}) as *const v128);")
+            si = v(); emit(f"    let {si} = v128_load(specs.add({i * 256 + 128 + ko}) as *const v128);")
+            svars.append((sr, si))
+        for oc in range(kp1):
+            accr, acci = None, None
+            for i in range(kp1):
+                ro = (i * kp1 + oc) * 256 + ko
+                yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
+                yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
+                xr, xi = svars[i]
+                prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
+                pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
+                if accr is None:
+                    accr, acci = prr, pii
+                else:
+                    nr = v(); emit(f"    let {nr} = f64x2_add({accr}, {prr});")
+                    ni = v(); emit(f"    let {ni} = f64x2_add({acci}, {pii});")
+                    accr, acci = nr, ni
+            emit(f"    v128_store(accs.add({oc * 256 + ko}) as *mut v128, {accr});")
+            emit(f"    v128_store(accs.add({oc * 256 + 128 + ko}) as *mut v128, {acci});")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac_x(n, levels):
     """All `levels` ks rows of one input coordinate in one pass: the accumulator
     load/store amortizes across the levels; zero digits just multiply by zero."""
@@ -367,8 +407,7 @@ print('#![cfg(target_arch = "wasm32")]')
 print("use core::arch::wasm32::*;")
 print()
 emit_fwd()
-emit_fwd(mac_rows=7, first=True)
-emit_fwd(mac_rows=7, first=False)
+emit_megamac(7)
 emit_inv()
 emit_ksmac(592)
 emit_ksmac_x(592, 6)
