@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 140295276** (@10d9e, entry 0029)
+**Current record: 139765254** (@10d9e, entry 0030)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -56,3 +56,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0027 | 2026-07-04 | @10d9e | 142242993 | -8566019 (new record) | `9c97c76` | [0027](history/entries/0027--10d9e.md) | Conjugate-pair untangle and omega-manip: each spectral pair computed once (−5.7%… |
 | 0028 | 2026-07-04 | @10d9e | 142230750 | -12243 (new record) | `9835c4f` | [0028](history/entries/0028--10d9e.md) | SSA-fuse pack→stage-1 and omega→stage-1 (−12k gas) Each stage-1 butterfly now co… |
 | 0029 | 2026-07-04 | @10d9e | 140295276 | -1935474 (new record) | `ca1d846` | [0029](history/entries/0029--10d9e.md) | n 576: another 8 CMux off the blind rotation (−1.36% gas) σ_lwe 2^50.25→2^50.45 … |
+| 0030 | 2026-07-04 | @10d9e | 139765254 | -530022 (new record) | `2cbe1f3` | [0030](history/entries/0030--10d9e.md) | Key-switch column tune-up: b folded into rows, branchless digits (−0.4% gas) Two… |
