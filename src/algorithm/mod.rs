@@ -110,6 +110,7 @@ impl GlweAcc {
             &self.body
         }
     }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn ext_mut(&mut self, i: usize) -> &mut [f64] {
         if i < self.mask.len() {
             &mut self.mask[i]
@@ -178,23 +179,6 @@ fn decompose(v: u64, l: usize, baselog: u32) -> [i64; MAX_L] {
             state = state.wrapping_add(1);
         }
         *slot = digit as i64;
-    }
-    out
-}
-
-/// `X^r * p mod (X^N+1)`, `r in [0, 2N)` (coefficients wrapping past `X^N` are negated).
-fn mul_monomial(p: &[u64], r: usize) -> Vec<u64> {
-    let n = p.len();
-    let r = r % (2 * n);
-    let mut out = vec![0u64; n];
-    for (i, &val) in p.iter().enumerate() {
-        let mut pos = i + r;
-        let mut v = val;
-        while pos >= n {
-            pos -= n;
-            v = v.wrapping_neg();
-        }
-        out[pos] = out[pos].wrapping_add(v);
     }
     out
 }
@@ -731,18 +715,33 @@ fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
     }
 }
 
-/// Build the accumulator test polynomial encoding LUT `f` (half-box centered, redundant).
-fn build_test_poly(p: &Params, lut: &Lut) -> Vec<u64> {
+/// Build the rotated accumulator body directly in torus-scale f64: the LUT box
+/// polynomial, rotated by `2n − box/2 − b̃`, evaluated coefficient-by-coefficient —
+/// no intermediate u64 polynomial, no double mul_monomial pass.
+fn build_rotated_body(p: &Params, lut: &Lut, b_tilde: usize) -> Vec<f64> {
     let n = p.poly;
     let p_eff = p.msg_modulus() as usize;
     let box_size = n / p_eff;
     let delta = p.delta();
-    let mut tv = vec![0u64; n];
-    for i in 0..n {
-        let m = (i / box_size) % p_eff;
-        tv[i] = lut.values[m].wrapping_mul(delta);
+    let two_n = 2 * n;
+    // out[j] = ±tv[src] with src = (j + b̃ + box/2) mod 2n (negacyclic sign)
+    let shift = (b_tilde + box_size / 2) % two_n;
+    let mut body = vec![0.0f64; n];
+    for (j, b) in body.iter_mut().enumerate() {
+        let mut src = j + shift;
+        let mut sgn = 1.0f64;
+        if src >= two_n {
+            src -= two_n;
+        }
+        if src >= n {
+            src -= n;
+            sgn = -1.0;
+        }
+        let m = (src / box_size) % p_eff;
+        let v = (lut.values[m].wrapping_mul(delta) as i64) as f64;
+        *b = sgn * v * 5.421010862427522e-20; // torus scale
     }
-    mul_monomial(&tv, 2 * n - box_size / 2)
+    body
 }
 
 /// Programmable bootstrap: refresh `ct` (LWE under `s`) while applying `lut`. Returns a
@@ -753,24 +752,19 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     let n = p.poly;
     let log2_2n = (2 * n).trailing_zeros();
 
-    // 1. Accumulator = test polynomial rotated by -b̃ (trivial GLWE), lifted to f64.
-    let test = build_test_poly(p, lut);
+    // 1. Accumulator = test polynomial rotated by -b̃ (trivial GLWE), torus-scale f64.
     let b_tilde = mod_switch(ct.b, log2_2n);
-    let body: Vec<f64> = mul_monomial(&test, 2 * n - b_tilde)
-        .iter()
-        .map(|&x| ((x as i64) as f64) * 5.421010862427522e-20) // torus scale (×2^-64, exact)
-        .collect();
-    let mut acc = GlweAcc::trivial(p.k, body);
+    let mut acc = GlweAcc::trivial(p.k, build_rotated_body(p, lut, b_tilde));
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
     let mut first = true;
-    for i in 0..p.n {
-        let a_tilde = mod_switch(ct.a[i], log2_2n);
+    for (ai, bsk_i) in ct.a.iter().zip(&sk.bsk) {
+        let a_tilde = mod_switch(*ai, log2_2n);
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, &sk.bsk[i], &mut acc, a_tilde, &mut ws, first);
+        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first);
         first = false;
     }
 
