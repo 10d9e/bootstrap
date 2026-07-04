@@ -484,17 +484,27 @@ def emit_fwd7_mac(kp1):
     print("\n".join(lines))
     print()
 
-def emit_inv():
+def emit_inv(upper_only=False, overwrite=False):
     """Inverse pipeline in the vertical layout: omega-manip writes straight to slots
     (rev7(k+1) = rev7(k)+64 — the output pair IS one slot, plain v128 stores, no
     lane-extract scatter), vertical stages, cross stage to natural order, untwist +
-    f64 accumulate."""
+    f64 accumulate. `upper_only` skips the −acc mirror (final CMux: never read again)."""
     _ctr[0] = 0
     lines.clear()
-    emit("/// Inverse of split-format `spec` accumulated into the [−acc | acc] extension")
-    emit("/// accumulator: `out[256+j] += coeff_j`, `out[j] -= coeff_j` — both copies kept")
-    emit("/// current so the forward can read any rotation as one contiguous window.")
-    emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 512]) {")
+    if overwrite:
+        emit("/// First-CMux inverse for mask components: the accumulator is known-zero,")
+        emit("/// so both copies are STORED (no loads, no adds) — and stale scratch from a")
+        emit("/// previous bootstrap needs no zeroing pass at all.")
+        emit("pub unsafe fn inv_set128(spec: &[f64; 256], out: &mut [f64; 512]) {")
+    elif upper_only:
+        emit("/// Final-CMux inverse: accumulates only the true (upper) copy — the −acc")
+        emit("/// mirror is never read after the last rotation.")
+        emit("pub unsafe fn inv_add_last128(spec: &[f64; 256], out: &mut [f64; 512]) {")
+    else:
+        emit("/// Inverse of split-format `spec` accumulated into the [−acc | acc] extension")
+        emit("/// accumulator: `out[256+j] += coeff_j`, `out[j] -= coeff_j` — both copies kept")
+        emit("/// current so the forward can read any rotation as one contiguous window.")
+        emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 512]) {")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let mut nre_buf = [0.0f64; 128];")
@@ -552,14 +562,21 @@ def emit_inv():
         # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate
         lo = v(); emit(f"    let {lo} = i64x2_shuffle::<0, 2>({cr}, {ci});")
         hi = v(); emit(f"    let {hi} = i64x2_shuffle::<1, 3>({cr}, {ci});")
-        o0 = load("out", 256 + 2 * j)
-        store("out", 256 + 2 * j, add(o0, lo))
-        o1 = load("out", 256 + 2 * j + 2)
-        store("out", 256 + 2 * j + 2, add(o1, hi))
-        n0 = load("out", 2 * j)
-        store("out", 2 * j, sub(n0, lo))
-        n1 = load("out", 2 * j + 2)
-        store("out", 2 * j + 2, sub(n1, hi))
+        if overwrite:
+            store("out", 256 + 2 * j, lo)
+            store("out", 256 + 2 * j + 2, hi)
+            store("out", 2 * j, neg(lo))
+            store("out", 2 * j + 2, neg(hi))
+        else:
+            o0 = load("out", 256 + 2 * j)
+            store("out", 256 + 2 * j, add(o0, lo))
+            o1 = load("out", 256 + 2 * j + 2)
+            store("out", 256 + 2 * j + 2, add(o1, hi))
+            if not upper_only:
+                n0 = load("out", 2 * j)
+                store("out", 2 * j, sub(n0, lo))
+                n1 = load("out", 2 * j + 2)
+                store("out", 2 * j + 2, sub(n1, hi))
     emit("}")
     print("\n".join(lines))
     print()
@@ -748,5 +765,7 @@ emit_fwd_ext(True)
 emit_fwd7_mac(7)
 emit_mac_first(7)
 emit_inv()
+emit_inv(upper_only=True)
+emit_inv(overwrite=True)
 emit_ksmac(576)
 emit_ksmac_xb_batch(576, 6, 4)
