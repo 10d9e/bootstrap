@@ -116,6 +116,25 @@ impl GlweAcc {
             .collect();
         GlweAcc { mask, body: b }
     }
+    /// Wrap a body already laid out as the split [E-lo|E-hi|O-lo|O-hi] extension
+    /// (generated path only: mask components stay uninitialized — the first CMux
+    /// overwrites them, see `trivial`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn from_split_body(k: usize, body: Vec<f64>) -> Self {
+        let two_n = body.len();
+        let mask = (0..k)
+            .map(|_| {
+                let mut v = Vec::with_capacity(two_n);
+                #[allow(clippy::uninit_vec)]
+                unsafe {
+                    v.set_len(two_n);
+                }
+                v
+            })
+            .collect();
+        GlweAcc { mask, body }
+    }
+
     /// The true accumulator polynomial (upper copy).
     fn comp(&self, i: usize) -> &[f64] {
         let e = self.ext(i);
@@ -186,7 +205,11 @@ impl FftWs {
             },
             diff: if gen_path { Vec::new() } else { vec![0u64; p.poly] },
             spec: if gen_path { Vec::new() } else { vec![0.0; 2 * m] },
-            specs: vec![0.0; (p.k + 1) * 2 * m],
+            specs: if gen_path {
+                vec![0.0; 2 * m] // only the first-CMux body spectrum lives here
+            } else {
+                vec![0.0; (p.k + 1) * 2 * m]
+            },
             acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
         }
@@ -477,7 +500,7 @@ fn cmux_assign(
                 // is 256 f64.
                 unsafe {
                     let sp: &mut [f64; 256] =
-                        &mut *(ws.specs.as_mut_ptr().add(i * 256) as *mut [f64; 256]);
+                        &mut *(ws.specs.as_mut_ptr() as *mut [f64; 256]); // slot 0: specs is one spectrum on the gen path
                     fft_gen::fwd_ext_a128(e.as_ptr(), rot_e_off, rot_o_off, c_half, sbase, sp);
                 }
             };
@@ -489,7 +512,7 @@ fn cmux_assign(
                 // SAFETY: shapes fixed above.
                 unsafe {
                     fft_gen::mac_body7_128(
-                        ws.specs.as_ptr().add(6 * 256),
+                        ws.specs.as_ptr(),
                         ggsw.rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
                     );
@@ -932,6 +955,39 @@ fn build_rotated_body(p: &Params, lut: &Lut, b_tilde: usize) -> Vec<f64> {
     body
 }
 
+/// Build the rotated LUT body directly in the split [E-lo|E-hi|O-lo|O-hi] extension
+/// layout (torus-scale f64), by runs: `body[j] = sgn·v` is piecewise constant in `j`
+/// with breakpoints where `src = (j + shift) mod 2n` crosses a box edge.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn build_split_body(p: &Params, lut: &Lut, b_tilde: usize) -> Vec<f64> {
+    let n = p.poly;
+    let h = n / 2;
+    let p_eff = p.msg_modulus() as usize;
+    let box_size = n / p_eff;
+    let delta = p.delta();
+    let two_n = 2 * n;
+    let shift = (b_tilde + box_size / 2) % two_n;
+    let mut e = vec![0.0f64; two_n];
+    let mut j = 0usize;
+    while j < n {
+        let src = (j + shift) % two_n;
+        let (s_red, sgn) = if src >= n { (src - n, -1.0) } else { (src, 1.0) };
+        let m = (s_red / box_size) % p_eff;
+        let v = sgn * ((lut.values[m].wrapping_mul(delta) as i64) as f64) * 5.421010862427522e-20;
+        let run_end = (j + (box_size - (s_red % box_size))).min(n);
+        // split fill: even j → E at h + j/2, odd j → O at n + h + j/2; mirrors at −h.
+        let mut jj = j;
+        while jj < run_end {
+            let (base, u) = if jj % 2 == 0 { (h, jj / 2) } else { (n + h, jj / 2) };
+            e[base + u] = v;
+            e[base - h + u] = -v;
+            jj += 1;
+        }
+        j = run_end;
+    }
+    e
+}
+
 /// Programmable bootstrap: refresh `ct` (LWE under `s`) while applying `lut`. Returns a
 /// fresh LWE under `s` encrypting `lut[message]`. This is the timed operation.
 pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
@@ -942,7 +998,16 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 1. Accumulator = test polynomial rotated by -b̃ (trivial GLWE), torus-scale f64.
     let b_tilde = mod_switch(ct.b, log2_2n);
-    let mut acc = GlweAcc::trivial(p.k, build_rotated_body(p, lut, b_tilde));
+    let gen_path = cfg!(target_arch = "wasm32") && p.k == 6 && n == 256;
+    let mut acc = if gen_path {
+        // Generated path: build the body DIRECTLY in the split [E-lo|E-hi|O-lo|O-hi]
+        // extension layout with run fills — the box test polynomial is piecewise
+        // constant (≤3 runs), so the per-coefficient div/mod chain and the separate
+        // split repack both disappear.
+        GlweAcc::from_split_body(p.k, build_split_body(p, lut, b_tilde))
+    } else {
+        GlweAcc::trivial(p.k, build_rotated_body(p, lut, b_tilde))
+    };
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());

@@ -925,6 +925,22 @@ def emit_inv7(kp1, mode="std"):
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let _ = s2v;")
     for comp in range(kp1):
+        if mode == "last" and comp == kp1 - 1:
+            # Body component: after the final CMux, sample-extract reads only ext[0]
+            # (the b read-out). Coefficient 0 of the delta is (1/M)·Σ re-bins of the
+            # MAC spectrum — one 64-load reduction replaces the whole pipeline.
+            emit(f"    // ---- component {comp}: coeff-0 only (b read-out) ----")
+            emit(f"    {{")
+            emit(f"    let spec = accs.add({comp * 256});")
+            emit(f"    let out = exts[{comp}];")
+            acc = load("spec", 0)
+            for o in range(2, 128, 2):
+                x = load("spec", o)
+                acc = add(acc, x)
+            emit(f"    let c0 = (f64x2_extract_lane::<0>({acc}) + f64x2_extract_lane::<1>({acc})) * 0.00390625f64;")
+            emit(f"    *out = *out - c0; // E-lo[0] -= delta_0 (lower copy accumulate)")
+            emit(f"    }}")
+            continue
         emit(f"    // ---- component {comp} ----")
         emit(f"    {{")
         emit(f"    let spec = accs.add({comp * 256});")
