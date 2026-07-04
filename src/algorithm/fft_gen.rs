@@ -6389,6 +6389,7 @@ pub unsafe fn fwd_ext_a128(ext: *const f64, rot_e_off: usize, rot_o_off: usize, 
 /// are runtime bases; every other address is a literal.
 /// SAFETY: exts are 512 f64 each; rot window [rot_off, rot_off+256) ⊆ [0,512);
 /// c_off ∈ {0, 256}; rows 7·7×256 f64; accs 7×256 f64; +simd128.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, rows: *const f64, accs: *mut f64) {
     let s2v = f64x2_splat(0.7071067811865476f64);
@@ -60185,6 +60186,7 @@ pub unsafe fn inv_set128(spec: &[f64; 256], out: &mut [f64; 512]) {
 /// Fused 7× inverse (std): omega-manip → split-radix → cross → untwist into
 /// the [E|O] extension accumulators, one call per CMux.
 /// SAFETY: accs 7×256 f64; each ext 512 f64; +simd128.
+#[inline(always)]
 pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     let half_c = f64x2_splat(0.5f64);
     let s2v = f64x2_splat(0.7071067811865476f64);
@@ -84470,6 +84472,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
 /// Fused 7× inverse (first): omega-manip → split-radix → cross → untwist into
 /// the [E|O] extension accumulators, one call per CMux.
 /// SAFETY: accs 7×256 f64; each ext 512 f64; +simd128.
+#[inline(always)]
 pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     let half_c = f64x2_splat(0.5f64);
     let s2v = f64x2_splat(0.7071067811865476f64);
@@ -106451,6 +106454,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
 /// Fused 7× inverse (last): omega-manip → split-radix → cross → untwist into
 /// the [E|O] extension accumulators, one call per CMux.
 /// SAFETY: accs 7×256 f64; each ext 512 f64; +simd128.
+#[inline(always)]
 pub unsafe fn inv7_last128(accs: *const f64, exts: [*mut f64; 7]) {
     let half_c = f64x2_splat(0.5f64);
     let s2v = f64x2_splat(0.7071067811865476f64);
