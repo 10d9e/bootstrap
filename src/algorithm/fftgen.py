@@ -681,6 +681,11 @@ def emit_ksmac_xb(n, levels):
     print("\n".join(lines))
     print()
 
+# ks gadget schedule: five base-4 levels + one base-2 tail level (11 kept bits).
+# Row-noise units Σ E[d²] drop 9 → 8 (the tail digit is {−1,0}), a free ~0.09 bits
+# of margin; the residual stays σ≈2^55 (2^52-bounded, rounding-centered).
+KS_SCHED = [(62, 3, 2), (60, 3, 2), (58, 3, 2), (56, 3, 2), (54, 3, 2), (53, 1, 1)]
+
 def emit_ks_all(n, levels, coords, blocks):
     """The whole key-switch in ONE kernel: an outer block loop with an unrolled body —
     in-kernel SIMD digit extraction, the fused column MAC over block-local [a-rows |
@@ -701,13 +706,16 @@ def emit_ks_all(n, levels, coords, blocks):
     emit(f"        let av = a_ext.add(g * {coords});")
     emit(f"        let dp = d.as_mut_ptr();")
     emit(f"        let koffv = i64x2_splat(koff as i64);")
-    emit(f"        let three = i64x2_splat(3);")
-    emit(f"        let two = i64x2_splat(2);")
+    emit(f"        let m3 = i64x2_splat(3);")
+    emit(f"        let c2 = i64x2_splat(2);")
+    emit(f"        let m1 = i64x2_splat(1);")
+    emit(f"        let c1 = i64x2_splat(1);")
     for p_ in range(coords // 2):
         emit(f"        {{")
         emit(f"            let v = i64x2_add(v128_load(av.add({2 * p_}) as *const v128), koffv);")
         for lev in range(levels):
-            emit(f"            v128_store(dp.add({2 * (p_ * levels + lev)}) as *mut v128, i64x2_sub(v128_and(u64x2_shr(v, {62 - 2 * lev}), three), two));")
+            sh, mk, ct_ = KS_SCHED[lev]
+            emit(f"            v128_store(dp.add({2 * (p_ * levels + lev)}) as *mut v128, i64x2_sub(v128_and(u64x2_shr(v, {sh}), m{mk}), c{ct_}));")
         emit(f"        }}")
     # splats
     for l in range(total):
@@ -910,5 +918,5 @@ emit_inv(overwrite=True)
 emit_inv7(7)
 emit_inv7(7, mode="first")
 emit_inv7(7, mode="last")
-emit_ksmac(576)
-emit_ks_all(576, 6, 16, 96)
+emit_ksmac(574)
+emit_ks_all(574, 6, 16, 96)
