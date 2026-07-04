@@ -716,16 +716,18 @@ def emit_ksmac_xb_batch(n, levels, coords):
     print("\n".join(lines))
     print()
 
-def emit_inv7(kp1):
-    """All seven standard inverse pipelines in one kernel: one call per CMux instead
-    of seven — call overhead, shadow-stack setup and constant materialization paid
-    once. First/last-CMux variants keep their per-component kernels."""
+def emit_inv7(kp1, mode="std"):
+    """All seven inverse pipelines in one kernel: one call per CMux instead of seven —
+    call overhead, shadow-stack setup and constant materialization paid once.
+    mode 'first': mask components overwrite (set), body accumulates.
+    mode 'last': upper copy only (the −acc mirror is dead after the final rotation)."""
     _ctr[0] = 0
     lines.clear()
-    emit(f"/// Fused {kp1}× inverse: omega-manip → split-radix → cross → untwist into the")
-    emit(f"/// [E|O] extension accumulators, one call per CMux.")
+    name = {"std": "inv7_add128", "first": "inv7_first128", "last": "inv7_last128"}[mode]
+    emit(f"/// Fused {kp1}× inverse ({mode}): omega-manip → split-radix → cross → untwist into")
+    emit(f"/// the [E|O] extension accumulators, one call per CMux.")
     emit(f"/// SAFETY: accs {kp1}×256 f64; each ext 512 f64; +simd128.")
-    emit(f"pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; {kp1}]) {{")
+    emit(f"pub unsafe fn {name}(accs: *const f64, exts: [*mut f64; {kp1}]) {{")
     emit("    let half_c = f64x2_splat(0.5f64);")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let _ = s2v;")
@@ -765,14 +767,22 @@ def emit_inv7(kp1):
             un = [w.conjugate() / (4 * M) for w in tw]  # absorbs the 2×·2× pipeline scale
             rv, iv = load("nre", j), load("nim", j)
             cr, ci = cmul_const(rv, iv, un[0], un[1])
-            o0 = load("out", 128 + j)
-            store("out", 128 + j, add(o0, cr))
-            o1 = load("out", 256 + 128 + j)
-            store("out", 256 + 128 + j, add(o1, ci))
-            n0 = load("out", j)
-            store("out", j, sub(n0, cr))
-            n1 = load("out", 256 + j)
-            store("out", 256 + j, sub(n1, ci))
+            if mode == "first" and comp < kp1 - 1:
+                # mask component: known-zero — overwrite both copies, no loads
+                store("out", 128 + j, cr)
+                store("out", 256 + 128 + j, ci)
+                store("out", j, neg(cr))
+                store("out", 256 + j, neg(ci))
+            else:
+                o0 = load("out", 128 + j)
+                store("out", 128 + j, add(o0, cr))
+                o1 = load("out", 256 + 128 + j)
+                store("out", 256 + 128 + j, add(o1, ci))
+                if mode != "last":
+                    n0 = load("out", j)
+                    store("out", j, sub(n0, cr))
+                    n1 = load("out", 256 + j)
+                    store("out", 256 + j, sub(n1, ci))
         emit(f"    }}")
     emit("}")
     print("\n".join(lines))
@@ -837,5 +847,7 @@ emit_inv()
 emit_inv(upper_only=True)
 emit_inv(overwrite=True)
 emit_inv7(7)
+emit_inv7(7, mode="first")
+emit_inv7(7, mode="last")
 emit_ksmac(576)
 emit_ksmac_xb_batch(576, 6, 16)
