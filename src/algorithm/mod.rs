@@ -78,6 +78,7 @@ struct GlweAcc {
 impl GlweAcc {
     fn trivial(k: usize, body: Vec<f64>) -> Self {
         let n = body.len();
+        #[allow(unused_mut)]
         let mut b = vec![0.0f64; 2 * n];
         for (j, &x) in body.iter().enumerate() {
             b[j] = -x;
@@ -85,7 +86,20 @@ impl GlweAcc {
         }
         // Generated path: the first CMux OVERWRITES every mask component (inv_set128),
         // so the mask never needs zero-filling there. f64 has no invalid bit patterns.
+        // Layout there is even/odd SPLIT: [E(2N/2)|O(2N/2)] with E[w] = ext_lin[2w] —
+        // rotation windows stay contiguous per parity and the pack/untwist shuffles
+        // disappear. The native/generic path keeps the linear [−acc | acc] layout.
         let gen_path = cfg!(target_arch = "wasm32") && k == 6 && n == 256;
+        if gen_path {
+            let mut e = vec![0.0f64; 2 * n];
+            for u in 0..n / 2 {
+                e[u] = -b[2 * u + n]; // E-lo = −acc even   (b upper half holds acc)
+                e[n / 2 + u] = b[2 * u + n]; // E-hi
+                e[n + u] = -b[2 * u + 1 + n]; // O-lo
+                e[n + n / 2 + u] = b[2 * u + 1 + n]; // O-hi
+            }
+            b = e;
+        }
         let mask = (0..k)
             .map(|_| {
                 if gen_path {
@@ -414,22 +428,26 @@ fn cmux_assign(
         // Generated straight-line MAC for the shipped shape (k+1=7, ℓ=1, M=128); the
         // i=0 variant overwrites, so the accumulator zeroing pass never runs.
         if kp1 == 7 && l == 1 && m2 == 256 {
-            // Rotation window into [−acc | acc]: r < N reads (rot − acc) via fwd_ext_a;
-            // r ≥ N folds the X^N = −1 sign into fwd_ext_b's negated scale constant.
-            let (rot_off, negated) = if r < 256 { (256 - r, false) } else { (512 - r, true) };
+            // Rotation window into the split [E|O] extension: W = 256−r (direct) or
+            // 512−r (X^N sign folded into the negated base). Window parity swaps the
+            // even/odd source arrays; the c window is the hi copy (or lo copy for the
+            // negated half, which also flips the digit sign — both fold into c_half
+            // and the sign-carrying base constant).
+            let (w_off, negated) = if r < 256 { (256 - r, false) } else { (512 - r, true) };
+            let (rot_e_off, rot_o_off) = if w_off % 2 == 0 {
+                (w_off / 2, 256 + w_off / 2)
+            } else {
+                (256 + w_off / 2, w_off / 2 + 1)
+            };
+            let (c_half, sbase) = if negated { (0, -base_f) } else { (128, base_f) };
             let run = |i: usize, acc: &GlweAcc, ws: &mut FftWs| {
                 let e = acc.ext(i);
-                // SAFETY: e is 512 f64; rot window [rot_off, rot_off+256) ⊆ [0,512);
-                // spec slot i is 256 f64.
+                // SAFETY: e is 512 f64; both windows stay within [0,512); spec slot i
+                // is 256 f64.
                 unsafe {
                     let sp: &mut [f64; 256] =
                         &mut *(ws.specs.as_mut_ptr().add(i * 256) as *mut [f64; 256]);
-                    let rot = e.as_ptr().add(rot_off);
-                    if negated {
-                        fft_gen::fwd_ext_b128(e.as_ptr(), rot, base_f, sp);
-                    } else {
-                        fft_gen::fwd_ext_a128(e.as_ptr(), rot, base_f, sp);
-                    }
+                    fft_gen::fwd_ext_a128(e.as_ptr(), rot_e_off, rot_o_off, c_half, sbase, sp);
                 }
             };
             if first {
@@ -472,14 +490,14 @@ fn cmux_assign(
                     acc.ext(5).as_ptr(),
                     acc.ext(6).as_ptr(),
                 ];
-                let (c_off, sbase) = if negated { (0, -base_f) } else { (256, base_f) };
-                // SAFETY: exts are 512 f64 each; window/c_off in-bounds; rows 49×256;
+                // SAFETY: exts are 512 f64 each; windows in-bounds; rows 49×256;
                 // acc 7×256 (shapes fixed above).
                 unsafe {
                     fft_gen::fwd7_mac128(
                         exts,
-                        rot_off,
-                        c_off,
+                        rot_e_off,
+                        rot_o_off,
+                        c_half,
                         sbase,
                         ggsw.rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
@@ -665,40 +683,35 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
 }
 
 /// Extract the constant coefficient of the f64 accumulator into an LWE under the
-/// flattened GLWE key (one mod-q read-out per coefficient, once per bootstrap).
+/// flattened GLWE key (one mod-1 read-out per coefficient, once per bootstrap).
+/// On the generated path the components are in split [E|O] layout: acc[2u] = ext[128+u],
+/// acc[2u+1] = ext[384+u].
 fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     let n = p.poly;
     let mut a = vec![0u64; p.k * n];
+    let gen_path = cfg!(target_arch = "wasm32") && p.k == 6 && n == 256;
+    if gen_path {
+        for i in 0..p.k {
+            let e = glwe.ext(i);
+            a[i * n] = torus_u64(e[128]);
+            // a[i·n + j] = torus(−acc[n−j]); parity(n−j) = parity(j).
+            // even j = 2v: −acc[2(128−v)] = −e[128 + 128−v] = −e[256−v]
+            // odd  j = 2v+1: −acc[2(127−v)+1] = −e[384 + 127−v] = −e[511−v]
+            for v_ in 1..128 {
+                a[i * n + 2 * v_] = torus_u64(-e[256 - v_]);
+            }
+            for v_ in 0..128 {
+                a[i * n + 2 * v_ + 1] = torus_u64(-e[511 - v_]);
+            }
+        }
+        return Lwe {
+            a,
+            b: torus_u64(glwe.ext(p.k)[128]),
+        };
+    }
     for i in 0..p.k {
         let m = glwe.comp(i);
         a[i * n] = torus_u64(m[0]);
-        #[cfg(target_arch = "wasm32")]
-        {
-            // SAFETY: +simd128 always on; m has n elements, j pairs stay in-bounds.
-            unsafe {
-                use core::arch::wasm32::*;
-                let two64 = f64x2_splat(18446744073709551616.0);
-                let out = a.as_mut_ptr().add(i * n);
-                let mp = m.as_ptr();
-                let mut j = 1usize;
-                while j + 1 < n {
-                    // lanes (−m[n−j], −m[n−j−1])
-                    let v0 = v128_load(mp.add(n - j - 1) as *const v128);
-                    let x = f64x2_neg(i64x2_shuffle::<1, 0>(v0, v0));
-                    let q = f64x2_nearest(x);
-                    let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two64));
-                    *out.add(j) = f64x2_extract_lane::<0>(r) as i64 as u64;
-                    *out.add(j + 1) = f64x2_extract_lane::<1>(r) as i64 as u64;
-                    j += 2;
-                }
-                while j < n {
-                    *out.add(j) = torus_u64(-m[n - j]);
-                    j += 1;
-                }
-            }
-            continue;
-        }
-        #[allow(unreachable_code)]
         for j in 1..n {
             a[i * n + j] = torus_u64(-m[n - j]);
         }
@@ -851,14 +864,17 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
-    let a_tildes: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
-    let last_idx = a_tildes.iter().rposition(|&t| t != 0).unwrap_or(0);
+    let last_idx = (0..p.n)
+        .rev()
+        .find(|&i| mod_switch(ct.a[i], log2_2n) != 0)
+        .unwrap_or(0);
     let mut first = true;
-    for (i, (&t, bsk_i)) in a_tildes.iter().zip(&sk.bsk).enumerate() {
-        if t == 0 {
+    for (i, (ai, bsk_i)) in ct.a.iter().zip(&sk.bsk).enumerate() {
+        let a_tilde = mod_switch(*ai, log2_2n);
+        if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, bsk_i, &mut acc, t as usize, &mut ws, first, i == last_idx);
+        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first, i == last_idx);
         first = false;
     }
 

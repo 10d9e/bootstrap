@@ -344,8 +344,12 @@ def emit_fwd_ext(negated):
     emit(f"/// digits of (rot − acc) are computed in the pack step from the [−acc|acc]")
     emit(f"/// extension buffer — no digit buffer, no separate decompose pass.")
     emit(f"/// SAFETY: ext 512 f64 ([−acc|acc]); rot points into ext with 256 readable; +simd128.")
-    emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, rot: *const f64, base: f64, spec: &mut [f64; 256]) {{")
+    emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, spec: &mut [f64; 256]) {{")
     emit("    let spec = spec.as_mut_ptr();")
+    emit("    let rot_e = ext.add(rot_e_off);")
+    emit("    let rot_o = ext.add(rot_o_off);")
+    emit("    let c_e = ext.add(c_half);")
+    emit("    let c_o = ext.add(256 + c_half);")
     emit("    let mut nre_buf = [0.0f64; 128];")
     emit("    let mut nim_buf = [0.0f64; 128];")
     emit("    let nre = nre_buf.as_mut_ptr();")
@@ -359,20 +363,18 @@ def emit_fwd_ext(negated):
     for t in range(HALF):
         tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
         digs = []
-        for half_ in (0, 2):
-            rv = load("rot", 4 * t + half_)
-            cv = load("ext", 256 + 4 * t + half_)
+        for arr_r, arr_c in (("rot_e", "c_e"), ("rot_o", "c_o")):
+            rv = load(arr_r, 2 * t)
+            cv = load(arr_c, 2 * t)
             # Torus-scale accumulator: (rot − c) IS the mod-1-able value, no ·2^-64.
-            # r ≥ N variant: digit input is −(w+c); d(−x) = −d(x), and the negation
-            # is folded into the (−base) scale constant — zero extra ops.
+            # The r ≥ N variant folds its sign into the (−base) scale constant; the
+            # variant here only selects operand association for exact parity with it.
             op = "f64x2_add" if negated else "f64x2_sub"
             t0 = v(); emit(f"    let {t0} = {op}({rv}, {cv});")
             y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
             d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
             digs.append(d)
-        cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
-        ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
-        xs.append(cmul_const(cr, ci, tw[0], tw[1]))
+        xs.append(cmul_const(digs[0], digs[1], tw[0], tw[1]))
     X = sr_fft(xs, forward=True)
     emit_cross_ssa(X, forward=True)
     emit("    let half_c = f64x2_splat(0.5f64);")
@@ -417,7 +419,7 @@ def emit_fwd7_mac(kp1):
     emit(f"/// SAFETY: exts are 512 f64 each; rot window [rot_off, rot_off+256) ⊆ [0,512);")
     emit(f"/// c_off ∈ {{0, 256}}; rows {kp1}·{kp1}×256 f64; accs {kp1}×256 f64; +simd128.")
     emit(f"#[allow(clippy::too_many_arguments)]")
-    emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], rot_off: usize, c_off: usize, base: f64, rows: *const f64, accs: *mut f64) {{")
+    emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, rows: *const f64, accs: *mut f64) {{")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let basev = f64x2_splat(base);")
     # per-component natural-order buffers after cross
@@ -431,24 +433,26 @@ def emit_fwd7_mac(kp1):
     for comp in range(kp1):
         emit(f"    // ---- component {comp}: pack+digits+h1, h4, h16, cross ----")
         emit(f"    {{")
-        emit(f"    let rot = exts[{comp}].add(rot_off);")
-        emit(f"    let cbase = exts[{comp}].add(c_off);")
+        emit(f"    let rot_e = exts[{comp}].add(rot_e_off);")
+        emit(f"    let rot_o = exts[{comp}].add(rot_o_off);")
+        emit(f"    let c_e = exts[{comp}].add(c_half);")
+        emit(f"    let c_o = exts[{comp}].add(256 + c_half);")
         emit(f"    let nre = nre{comp}_buf.as_mut_ptr();")
         emit(f"    let nim = nim{comp}_buf.as_mut_ptr();")
         xs = []
         for t in range(HALF):
             tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
+            # Split layout: even/odd coefficient arrays — the digit vectors ARE the
+            # (even, odd) z-components directly, no deinterleave shuffles.
             digs = []
-            for half_ in (0, 2):
-                rv = load("rot", 4 * t + half_)
-                cv = load("cbase", 4 * t + half_)
+            for arr_r, arr_c in (("rot_e", "c_e"), ("rot_o", "c_o")):
+                rv = load(arr_r, 2 * t)
+                cv = load(arr_c, 2 * t)
                 t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
                 y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
                 d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
                 digs.append(d)
-            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
-            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
-            xs.append(cmul_const(cr, ci, tw[0], tw[1]))
+            xs.append(cmul_const(digs[0], digs[1], tw[0], tw[1]))
         X = sr_fft(xs, forward=True)
         emit_cross_ssa(X, forward=True)
         emit(f"    }}")
@@ -557,24 +561,23 @@ def emit_inv(upper_only=False, overwrite=False):
         un = [w.conjugate() / (4 * M) for w in tw]  # absorbs the 2×·2× pipeline scale
         rv, iv = load("nre", j), load("nim", j)
         cr, ci = cmul_const(rv, iv, un[0], un[1])
-        # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate
-        lo = v(); emit(f"    let {lo} = i64x2_shuffle::<0, 2>({cr}, {ci});")
-        hi = v(); emit(f"    let {hi} = i64x2_shuffle::<1, 3>({cr}, {ci});")
+        # Split [E|O] layout: cr = even coeffs (2j, 2j+2) → E[128+j]; ci = odd → O[128+j].
+        # No interleave shuffles; mirrors at E[j]/O[j].
         if overwrite:
-            store("out", 256 + 2 * j, lo)
-            store("out", 256 + 2 * j + 2, hi)
-            store("out", 2 * j, neg(lo))
-            store("out", 2 * j + 2, neg(hi))
+            store("out", 128 + j, cr)
+            store("out", 256 + 128 + j, ci)
+            store("out", j, neg(cr))
+            store("out", 256 + j, neg(ci))
         else:
-            o0 = load("out", 256 + 2 * j)
-            store("out", 256 + 2 * j, add(o0, lo))
-            o1 = load("out", 256 + 2 * j + 2)
-            store("out", 256 + 2 * j + 2, add(o1, hi))
+            o0 = load("out", 128 + j)
+            store("out", 128 + j, add(o0, cr))
+            o1 = load("out", 256 + 128 + j)
+            store("out", 256 + 128 + j, add(o1, ci))
             if not upper_only:
-                n0 = load("out", 2 * j)
-                store("out", 2 * j, sub(n0, lo))
-                n1 = load("out", 2 * j + 2)
-                store("out", 2 * j + 2, sub(n1, hi))
+                n0 = load("out", j)
+                store("out", j, sub(n0, cr))
+                n1 = load("out", 256 + j)
+                store("out", 256 + j, sub(n1, ci))
     emit("}")
     print("\n".join(lines))
     print()
@@ -759,7 +762,6 @@ print("use core::arch::wasm32::*;")
 print()
 emit_fwd()
 emit_fwd_ext(False)
-emit_fwd_ext(True)
 emit_fwd7_mac(7)
 emit_mac_first(7)
 emit_inv()
