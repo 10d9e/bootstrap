@@ -553,6 +553,35 @@ def emit_ksmac_xb(n, levels):
     print("\n".join(lines))
     print()
 
+def emit_ksmac_xb_batch(n, levels, coords):
+    """Multi-coordinate fused ks column MAC over [a|b] rows: one accumulator pass
+    applies all `coords`·`levels` rows — the ab load/store amortizes `coords`×."""
+    _ctr[0] = 0
+    lines.clear()
+    w = n + 1
+    total = levels * coords
+    emit(f"/// Fused key-switch column MAC for n={n}: {coords} coordinates × ℓ={levels} rows")
+    emit(f"/// ([a|b] layout) in ONE accumulator pass — ab traffic amortized {coords}×.")
+    emit(f"/// SAFETY: ab has {w} u64; rows has {total}·{w} contiguous u64; d has {total}; +simd128.")
+    emit(f"pub unsafe fn ks_mac{n}b_x{levels}x{coords}(ab: *mut u64, rows: *const u64, d: &[i64; {total}]) {{")
+    for l in range(total):
+        emit(f"    let d{l} = i64x2_splat(d[{l}]);")
+    for o in range(0, n, 2):
+        av = load("ab", o)
+        acc = av
+        for l in range(total):
+            rv = load("rows", l * w + o)
+            t = v(); emit(f"    let {t} = i64x2_sub({acc}, i64x2_mul({rv}, d{l}));")
+            acc = t
+        emit(f"    v128_store(ab.add({o}) as *mut v128, {acc});")
+    emit(f"    let mut b = *ab.add({n});")
+    for l in range(total):
+        emit(f"    b = b.wrapping_sub((d[{l}] as u64).wrapping_mul(*rows.add({l * w + n})));")
+    emit(f"    *ab.add({n}) = b;")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac_x(n, levels):
     """All `levels` ks rows of one input coordinate in one pass: the accumulator
     load/store amortizes across the levels; zero digits just multiply by zero."""
@@ -611,4 +640,4 @@ emit_megamac(7)
 emit_mac_first(7)
 emit_inv()
 emit_ksmac(576)
-emit_ksmac_xb(576, 6)
+emit_ksmac_xb_batch(576, 6, 4)
