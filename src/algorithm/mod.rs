@@ -684,17 +684,17 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
                 }
                 o
             };
-            let mut d24 = [0i64; 24];
-            for (g, quad) in ct.a.chunks_exact(4).enumerate() {
-                for (c, aj) in quad.iter().enumerate() {
+            let mut d48 = [0i64; 48];
+            for (g, oct) in ct.a.chunks_exact(8).enumerate() {
+                for (c, aj) in oct.iter().enumerate() {
                     let v = aj.wrapping_add(KOFF);
                     for lev in 0..6 {
-                        d24[c * 6 + lev] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
+                        d48[c * 6 + lev] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
                     }
                 }
-                // SAFETY: shapes fixed above; the 24 rows of 4 coordinates are contiguous.
+                // SAFETY: shapes fixed above; the 48 rows of 8 coordinates are contiguous.
                 unsafe {
-                    fft_gen::ks_mac576b_x6x4(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 24 * 577), &d24);
+                    fft_gen::ks_mac576b_x6x8(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 48 * 577), &d48);
                 }
             }
             let b = ab[576];
