@@ -421,14 +421,29 @@ fn cmux_assign(
                     );
                 }
             } else {
-                for i in 0..7 {
-                    run(i, acc, ws);
-                }
-                // One MAC pass over all 49 (spectrum, row) pairs per bin: the 7 output
-                // accumulators live in registers, so acc memory round-trips vanish.
-                // SAFETY: specs/acc are 7×256; rows are 49×256 (shapes fixed above).
+                // Whole forward half in one kernel: 7 digit-extracting FFTs + the 7×7
+                // MAC, spectra never leaving registers (no specs buffer round-trip).
+                let exts: [*const f64; 7] = [
+                    acc.ext(0).as_ptr(),
+                    acc.ext(1).as_ptr(),
+                    acc.ext(2).as_ptr(),
+                    acc.ext(3).as_ptr(),
+                    acc.ext(4).as_ptr(),
+                    acc.ext(5).as_ptr(),
+                    acc.ext(6).as_ptr(),
+                ];
+                let (c_off, sbase) = if negated { (0, -base_f) } else { (256, base_f) };
+                // SAFETY: exts are 512 f64 each; window/c_off in-bounds; rows 49×256;
+                // acc 7×256 (shapes fixed above).
                 unsafe {
-                    fft_gen::mac7x7_128(ws.specs.as_ptr(), ggsw.rows.as_ptr(), ws.acc.as_mut_ptr());
+                    fft_gen::fwd7_mac128(
+                        exts,
+                        rot_off,
+                        c_off,
+                        sbase,
+                        ggsw.rows.as_ptr(),
+                        ws.acc.as_mut_ptr(),
+                    );
                 }
             }
             for oc in 0..7 {
