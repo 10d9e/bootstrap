@@ -379,7 +379,7 @@ def emit_fwd_ext(negated):
     for k in range(0, HALF, 2):
         kb = M - 2 - k
         om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
-        omp = [w * complex(0.0, -0.5) for w in om]
+        omp = [w * complex(0.0, -1.0) for w in om]  # −iω: ½ folded into the untwist
         ckr, cki = load("nre", k), load("nim", k)
         rr, ri = load("nre", kb), load("nim", kb)
         cmr = revlanes(rr)
@@ -389,11 +389,9 @@ def emit_fwd_ext(negated):
         wr = sub(ckr, cmr)
         wi = add(cki, cmi)
         pr, pi = cmul_const(wr, wi, omp[0], omp[1])
-        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
-        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
-        xr, xi = add(hur, pr), add(hui, pi)
-        sbr_ = sub(hur, pr)
-        sbi_ = sub(hui, pi)
+        xr, xi = add(ur, pr), add(ui, pi)                      # 2×spec
+        sbr_ = sub(ur, pr)
+        sbi_ = sub(ui, pi)
         ybr = revlanes(sbr_)
         ybi = neg(revlanes(sbi_))
         store("spec", k, xr)
@@ -422,7 +420,6 @@ def emit_fwd7_mac(kp1):
     emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], rot_off: usize, c_off: usize, base: f64, rows: *const f64, accs: *mut f64) {{")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let basev = f64x2_splat(base);")
-    emit("    let half_c = f64x2_splat(0.5f64);")
     # per-component natural-order buffers after cross
     for i in range(kp1):
         emit(f"    let mut nre{i}_buf = [0.0f64; 128];")
@@ -460,7 +457,7 @@ def emit_fwd7_mac(kp1):
     for k in range(0, HALF, 2):
         kb = M - 2 - k
         om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
-        omp = [w * complex(0.0, -0.5) for w in om]
+        omp = [w * complex(0.0, -1.0) for w in om]  # −iω: ½ folded into the untwist
         specsA = []
         specsB = []
         for comp in range(kp1):
@@ -475,11 +472,9 @@ def emit_fwd7_mac(kp1):
             wr = sub(ckr, cmr)
             wi = add(cki, cmi)
             pr, pi = cmul_const(wr, wi, omp[0], omp[1])
-            hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
-            hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
-            specsA.append((add(hur, pr), add(hui, pi)))
-            sbr_ = sub(hur, pr)
-            sbi_ = sub(hui, pi)
+            specsA.append((add(ur, pr), add(ui, pi)))          # 2×spec
+            sbr_ = sub(ur, pr)
+            sbi_ = sub(ui, pi)
             specsB.append((revlanes(sbr_), neg(revlanes(sbi_))))
         for grp, specs in ((k, specsA), (kb, specsB)):
             for oc in range(kp1):
@@ -539,7 +534,7 @@ def emit_inv(upper_only=False, overwrite=False):
     for k in range(0, HALF, 2):
         kb = M - 2 - k
         om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
-        oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
+        oip = [complex(0.0, 1.0) / w for w in om]  # i/ω: ½ folded into the untwist
         skr, ski = load("spec", k), load("spec", M + k)
         rr, ri = load("spec", kb), load("spec", M + kb)
         smr = revlanes(rr)
@@ -549,11 +544,9 @@ def emit_inv(upper_only=False, overwrite=False):
         wr = sub(skr, smr)
         wi = add(ski, smi)
         pr, pi = cmul_const(wr, wi, oip[0], oip[1])
-        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
-        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
-        xs[k // 2] = (add(hur, pr), add(hui, pi))
-        br_ = sub(hur, pr)
-        bi_ = sub(hui, pi)
+        xs[k // 2] = (add(ur, pr), add(ui, pi))                # 2×buf
+        br_ = sub(ur, pr)
+        bi_ = sub(ui, pi)
         obr = revlanes(br_)
         obi = neg(revlanes(bi_))
         xs[kb // 2] = (obr, obi)
@@ -561,7 +554,7 @@ def emit_inv(upper_only=False, overwrite=False):
     emit_cross_ssa(X, forward=False)
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
-        un = [w.conjugate() / M for w in tw]
+        un = [w.conjugate() / (4 * M) for w in tw]  # absorbs the 2×·2× pipeline scale
         rv, iv = load("nre", j), load("nim", j)
         cr, ci = cmul_const(rv, iv, un[0], un[1])
         # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate

@@ -83,10 +83,24 @@ impl GlweAcc {
             b[j] = -x;
             b[n + j] = x;
         }
-        GlweAcc {
-            mask: vec![vec![0.0f64; 2 * n]; k],
-            body: b,
-        }
+        // Generated path: the first CMux OVERWRITES every mask component (inv_set128),
+        // so the mask never needs zero-filling there. f64 has no invalid bit patterns.
+        let gen_path = cfg!(target_arch = "wasm32") && k == 6 && n == 256;
+        let mask = (0..k)
+            .map(|_| {
+                if gen_path {
+                    let mut v = Vec::with_capacity(2 * n);
+                    #[allow(clippy::uninit_vec)]
+                    unsafe {
+                        v.set_len(2 * n);
+                    }
+                    v
+                } else {
+                    vec![0.0f64; 2 * n]
+                }
+            })
+            .collect();
+        GlweAcc { mask, body: b }
     }
     /// The true accumulator polynomial (upper copy).
     fn comp(&self, i: usize) -> &[f64] {
@@ -146,10 +160,18 @@ impl FftWs {
         for i in 0..p.pbs_l as u32 {
             offset = offset.wrapping_add((1u64 << (p.pbs_baselog - 1)) << (64 - (i + 1) * p.pbs_baselog));
         }
+        // The generated path (wasm, shipped shape) never touches the generic-path
+        // buffers — skip their allocation and zero-fill inside the timed call.
+        let gen_path =
+            cfg!(target_arch = "wasm32") && p.k == 6 && p.pbs_l == 1 && p.poly == 256;
         FftWs {
-            digits: vec![vec![0.0f64; p.poly]; p.pbs_l],
-            diff: vec![0u64; p.poly],
-            spec: vec![0.0; 2 * m],
+            digits: if gen_path {
+                Vec::new()
+            } else {
+                vec![vec![0.0f64; p.poly]; p.pbs_l]
+            },
+            diff: if gen_path { Vec::new() } else { vec![0u64; p.poly] },
+            spec: if gen_path { Vec::new() } else { vec![0.0; 2 * m] },
             specs: vec![0.0; (p.k + 1) * 2 * m],
             acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
@@ -650,6 +672,33 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     for i in 0..p.k {
         let m = glwe.comp(i);
         a[i * n] = torus_u64(m[0]);
+        #[cfg(target_arch = "wasm32")]
+        {
+            // SAFETY: +simd128 always on; m has n elements, j pairs stay in-bounds.
+            unsafe {
+                use core::arch::wasm32::*;
+                let two64 = f64x2_splat(18446744073709551616.0);
+                let out = a.as_mut_ptr().add(i * n);
+                let mp = m.as_ptr();
+                let mut j = 1usize;
+                while j + 1 < n {
+                    // lanes (−m[n−j], −m[n−j−1])
+                    let v0 = v128_load(mp.add(n - j - 1) as *const v128);
+                    let x = f64x2_neg(i64x2_shuffle::<1, 0>(v0, v0));
+                    let q = f64x2_nearest(x);
+                    let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two64));
+                    *out.add(j) = f64x2_extract_lane::<0>(r) as i64 as u64;
+                    *out.add(j + 1) = f64x2_extract_lane::<1>(r) as i64 as u64;
+                    j += 2;
+                }
+                while j < n {
+                    *out.add(j) = torus_u64(-m[n - j]);
+                    j += 1;
+                }
+            }
+            continue;
+        }
+        #[allow(unreachable_code)]
         for j in 1..n {
             a[i * n + j] = torus_u64(-m[n - j]);
         }
@@ -802,17 +851,14 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
-    let last_idx = (0..p.n)
-        .rev()
-        .find(|&i| mod_switch(ct.a[i], log2_2n) != 0)
-        .unwrap_or(0);
+    let a_tildes: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
+    let last_idx = a_tildes.iter().rposition(|&t| t != 0).unwrap_or(0);
     let mut first = true;
-    for (i, (ai, bsk_i)) in ct.a.iter().zip(&sk.bsk).enumerate() {
-        let a_tilde = mod_switch(*ai, log2_2n);
-        if a_tilde == 0 {
+    for (i, (&t, bsk_i)) in a_tildes.iter().zip(&sk.bsk).enumerate() {
+        if t == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first, i == last_idx);
+        cmux_assign(p, fft, bsk_i, &mut acc, t as usize, &mut ws, first, i == last_idx);
         first = false;
     }
 
