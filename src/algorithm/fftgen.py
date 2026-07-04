@@ -375,6 +375,115 @@ def emit_fwd_ext(negated):
     print("\n".join(lines))
     print()
 
+def emit_fwd7_mac(kp1):
+    """The whole CMux forward half in one kernel: 7 forward pipelines (digit extraction
+    from the extension buffers, vertical stages, cross), then a merged conj-pair
+    untangle whose spectra feed BOTH bin-groups' MACs straight from registers — the
+    spectrum buffer between forward and MAC disappears. Variant selection is runtime:
+    `c_off` picks the direct copy (256) or negated copy (0), `base` carries the digit
+    sign (see fwd_ext)."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused 7×(forward FFT with inline digit extraction) + {kp1}×{kp1} MAC:")
+    emit(f"/// the untangled spectra never leave registers. rot/c windows per component")
+    emit(f"/// are runtime bases; every other address is a literal.")
+    emit(f"/// SAFETY: exts are 512 f64 each; rot window [rot_off, rot_off+256) ⊆ [0,512);")
+    emit(f"/// c_off ∈ {{0, 256}}; rows {kp1}·{kp1}×256 f64; accs {kp1}×256 f64; +simd128.")
+    emit(f"#[allow(clippy::too_many_arguments)]")
+    emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], rot_off: usize, c_off: usize, base: f64, rows: *const f64, accs: *mut f64) {{")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    emit("    let basev = f64x2_splat(base);")
+    emit("    let half_c = f64x2_splat(0.5f64);")
+    # per-component natural-order buffers after cross
+    for i in range(kp1):
+        emit(f"    let mut nre{i}_buf = [0.0f64; 128];")
+        emit(f"    let mut nim{i}_buf = [0.0f64; 128];")
+    for i in range(kp1):
+        emit(f"    let re = nre{i}_buf.as_mut_ptr();")  # placeholder replaced below
+        break
+    lines.pop()  # drop placeholder
+    for comp in range(kp1):
+        emit(f"    // ---- component {comp}: pack+digits+h1, h4, h16, cross ----")
+        emit(f"    {{")
+        emit(f"    let rot = exts[{comp}].add(rot_off);")
+        emit(f"    let cbase = exts[{comp}].add(c_off);")
+        emit(f"    let mut re_buf = [0.0f64; 128];")
+        emit(f"    let mut im_buf = [0.0f64; 128];")
+        emit(f"    let re = re_buf.as_mut_ptr();")
+        emit(f"    let im = im_buf.as_mut_ptr();")
+        emit(f"    let nre = nre{comp}_buf.as_mut_ptr();")
+        emit(f"    let nim = nim{comp}_buf.as_mut_ptr();")
+        for q in range(HALF // 4):
+            vals = []
+            for t in range(4 * q, 4 * q + 4):
+                r = rev6(t)
+                tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
+                digs = []
+                for half_ in (0, 2):
+                    rv = load("rot", 4 * r + half_)
+                    cv = load("cbase", 4 * r + half_)
+                    t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
+                    y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
+                    d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
+                    digs.append(d)
+                cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
+                ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
+                vals.append(cmul_const(cr, ci, tw[0], tw[1]))
+            outs = h1_butterfly(vals, forward=True)
+            for idx2, op_ in enumerate(outs):
+                store("re", 2 * (4 * q + idx2), op_[0])
+                store("im", 2 * (4 * q + idx2), op_[1])
+        emit_vstages(forward=True, skip_h1=True)
+        emit_cross(forward=True)
+        emit(f"    }}")
+    # merged conj-pair untangle + dual-group MAC
+    emit(f"    // ---- merged untangle + MAC: pair (k, kb) feeds both bin groups ----")
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k
+        om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+        omp = [w * complex(0.0, -0.5) for w in om]
+        specsA = []
+        specsB = []
+        for comp in range(kp1):
+            ckr = v(); emit(f"    let {ckr} = v128_load(nre{comp}_buf.as_ptr().add({k}) as *const v128);")
+            cki = v(); emit(f"    let {cki} = v128_load(nim{comp}_buf.as_ptr().add({k}) as *const v128);")
+            rr = v(); emit(f"    let {rr} = v128_load(nre{comp}_buf.as_ptr().add({kb}) as *const v128);")
+            ri = v(); emit(f"    let {ri} = v128_load(nim{comp}_buf.as_ptr().add({kb}) as *const v128);")
+            cmr = revlanes(rr)
+            cmi = revlanes(ri)
+            ur = add(ckr, cmr)
+            ui = sub(cki, cmi)
+            wr = sub(ckr, cmr)
+            wi = add(cki, cmi)
+            pr, pi = cmul_const(wr, wi, omp[0], omp[1])
+            hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+            hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+            specsA.append((add(hur, pr), add(hui, pi)))
+            sbr_ = sub(hur, pr)
+            sbi_ = sub(hui, pi)
+            specsB.append((revlanes(sbr_), neg(revlanes(sbi_))))
+        for grp, specs in ((k, specsA), (kb, specsB)):
+            for oc in range(kp1):
+                accr, acci = None, None
+                for i in range(kp1):
+                    ro = (i * kp1 + oc) * 256 + grp
+                    xr, xi = specs[i]
+                    yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
+                    yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
+                    prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
+                    pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
+                    if accr is None:
+                        accr, acci = prr, pii
+                    else:
+                        nr = v(); emit(f"    let {nr} = f64x2_add({accr}, {prr});")
+                        ni = v(); emit(f"    let {ni} = f64x2_add({acci}, {pii});")
+                        accr, acci = nr, ni
+                emit(f"    v128_store(accs.add({oc * 256 + grp}) as *mut v128, {accr});")
+                emit(f"    v128_store(accs.add({oc * 256 + 128 + grp}) as *mut v128, {acci});")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_inv():
     """Inverse pipeline in the vertical layout: omega-manip writes straight to slots
     (rev7(k+1) = rev7(k)+64 — the output pair IS one slot, plain v128 stores, no
@@ -636,7 +745,7 @@ print()
 emit_fwd()
 emit_fwd_ext(False)
 emit_fwd_ext(True)
-emit_megamac(7)
+emit_fwd7_mac(7)
 emit_mac_first(7)
 emit_inv()
 emit_ksmac(576)
