@@ -681,6 +681,59 @@ def emit_ksmac_xb(n, levels):
     print("\n".join(lines))
     print()
 
+def emit_ks_all(n, levels, coords, blocks):
+    """The whole key-switch in ONE kernel: an outer block loop with an unrolled body —
+    in-kernel SIMD digit extraction, the fused column MAC over block-local [a-rows |
+    b-vec] layout (b values contiguous pair-major, so the body tail rides i64x2 too)."""
+    _ctr[0] = 0
+    lines.clear()
+    total = levels * coords
+    bstride = total * n + total  # 96 a-rows of n + 96 b values
+    emit(f"/// Whole key-switch: {blocks} blocks × ({coords} coords × ℓ={levels}) in one call.")
+    emit(f"/// Block layout: [{total} a-rows({n}) | b-vec({total}, pair-major)]. Digits are")
+    emit(f"/// extracted in-kernel (i64x2, offset trick), the b tail is vectorized.")
+    emit(f"/// SAFETY: ab {n}+1 u64; ksk {blocks}·{bstride} u64; a_ext {blocks}·{coords} u64; +simd128.")
+    emit(f"pub unsafe fn ks_all{n}(ab: *mut u64, ksk: *const u64, a_ext: *const u64, koff: u64) {{")
+    emit(f"    let mut d = [0i64; {total}];")
+    emit(f"    let mut bacc = i64x2_splat(0);")
+    emit(f"    for g in 0..{blocks}usize {{")
+    emit(f"        let rows = ksk.add(g * {bstride});")
+    emit(f"        let av = a_ext.add(g * {coords});")
+    emit(f"        let dp = d.as_mut_ptr();")
+    emit(f"        let koffv = i64x2_splat(koff as i64);")
+    emit(f"        let three = i64x2_splat(3);")
+    emit(f"        let two = i64x2_splat(2);")
+    for p_ in range(coords // 2):
+        emit(f"        {{")
+        emit(f"            let v = i64x2_add(v128_load(av.add({2 * p_}) as *const v128), koffv);")
+        for lev in range(levels):
+            emit(f"            v128_store(dp.add({2 * (p_ * levels + lev)}) as *mut v128, i64x2_sub(v128_and(u64x2_shr(v, {62 - 2 * lev}), three), two));")
+        emit(f"        }}")
+    # splats
+    for l in range(total):
+        c, lev = divmod(l, levels)
+        p_, delta = divmod(c, 2)
+        emit(f"        let d{l} = i64x2_splat(d[{2 * (p_ * levels + lev) + delta}]);")
+    for o in range(0, n, 2):
+        av2 = load("ab", o)
+        acc = av2
+        for l in range(total):
+            rv = load("rows", l * n + o)
+            t = v(); emit(f"        let {t} = i64x2_sub({acc}, i64x2_mul({rv}, d{l}));")
+            acc = t
+        emit(f"        v128_store(ab.add({o}) as *mut v128, {acc});")
+    # vectorized b tail: b_acc -= Σ d_pair · b_pair
+    emit(f"        let bv = rows.add({total * n});")
+    emit(f"        let ddp = d.as_ptr();")
+    for u in range(0, total, 2):
+        emit(f"        bacc = i64x2_sub(bacc, i64x2_mul(v128_load(bv.add({u}) as *const v128), v128_load(ddp.add({u}) as *const v128)));")
+    emit(f"    }}")
+    emit(f"    let b = (*ab.add({n})).wrapping_add(i64x2_extract_lane::<0>(bacc) as u64).wrapping_add(i64x2_extract_lane::<1>(bacc) as u64);")
+    emit(f"    *ab.add({n}) = b;")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac_xb_batch(n, levels, coords):
     """Multi-coordinate fused ks column MAC over [a|b] rows: one accumulator pass
     applies all `coords`·`levels` rows — the ab load/store amortizes `coords`×."""
@@ -775,16 +828,22 @@ def emit_inv7(kp1, mode="std"):
                 store("out", 256 + 128 + j, ci)
                 store("out", j, neg(cr))
                 store("out", 256 + j, neg(ci))
+            elif mode == "last":
+                # only the −acc mirror is read after the final rotation (sample-extract
+                # consumes the lower copy negation-free)
+                n0 = load("out", j)
+                store("out", j, sub(n0, cr))
+                n1 = load("out", 256 + j)
+                store("out", 256 + j, sub(n1, ci))
             else:
                 o0 = load("out", 128 + j)
                 store("out", 128 + j, add(o0, cr))
                 o1 = load("out", 256 + 128 + j)
                 store("out", 256 + 128 + j, add(o1, ci))
-                if mode != "last":
-                    n0 = load("out", j)
-                    store("out", j, sub(n0, cr))
-                    n1 = load("out", 256 + j)
-                    store("out", 256 + j, sub(n1, ci))
+                n0 = load("out", j)
+                store("out", j, sub(n0, cr))
+                n1 = load("out", 256 + j)
+                store("out", 256 + j, sub(n1, ci))
         emit(f"    }}")
     emit("}")
     print("\n".join(lines))
@@ -852,4 +911,4 @@ emit_inv7(7)
 emit_inv7(7, mode="first")
 emit_inv7(7, mode="last")
 emit_ksmac(576)
-emit_ksmac_xb_batch(576, 6, 16)
+emit_ks_all(576, 6, 16, 96)

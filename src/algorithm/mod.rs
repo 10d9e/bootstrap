@@ -297,18 +297,25 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         .collect();
 
     let rows = glwe_flat.len() * params.ks_l;
-    // Rows of length n+1: [a | b] — the fused column kernel applies the body term in
-    // its scalar tail, so the caller has no separate b loop.
+    // Block layout for the whole-key-switch kernel: per 16-coordinate block,
+    // [96 a-rows (n each) | 96 b values in pair-major order] — a-rows at stride n,
+    // b values contiguous so the kernel's body tail rides i64x2.
     let mut ksk_a = Vec::with_capacity(rows * (params.n + 1));
     let mut ksk_b = Vec::with_capacity(rows);
-    for j in 0..glwe_flat.len() {
-        for lev in 0..params.ks_l {
-            let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
-            let row = lwe_encrypt_raw(&params, &sk.lwe, glwe_flat[j].wrapping_mul(weight), &mut rng);
-            ksk_a.extend_from_slice(&row.a);
-            ksk_a.push(row.b);
-            ksk_b.push(row.b);
+    let coords_per_block = 16.min(glwe_flat.len());
+    for blk in glwe_flat.chunks(coords_per_block) {
+        let mut b_block = vec![0u64; blk.len() * params.ks_l];
+        for (c, &keybit) in blk.iter().enumerate() {
+            for lev in 0..params.ks_l {
+                let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
+                let row = lwe_encrypt_raw(&params, &sk.lwe, keybit.wrapping_mul(weight), &mut rng);
+                ksk_a.extend_from_slice(&row.a);
+                let (p_, delta) = (c / 2, c % 2);
+                b_block[2 * (p_ * params.ks_l + lev) + delta] = row.b;
+                ksk_b.push(row.b);
+            }
         }
+        ksk_a.extend_from_slice(&b_block);
     }
 
     ServerKey {
@@ -695,10 +702,10 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     if gen_path {
         for i in 0..p.k {
             let e = glwe.ext(i);
-            a[i * n] = torus_u64(e[128]);
-            // a[i·n + j] = torus(−acc[n−j]); parity(n−j) = parity(j):
-            // even j = 2v: −e[256−v]; odd j = 2v+1: −e[511−v] — both reversed
-            // contiguous windows, two lanes per pass.
+            a[i * n] = torus_u64(-e[0]); // acc[0] = −(E-lo[0])
+            // a[i·n + j] = torus(−acc[n−j]) read NEGATION-FREE from the −acc mirror
+            // (the last-CMux inverse maintains the lower copy): even j = 2v: e[128−v];
+            // odd j = 2v+1: e[383−v] — reversed contiguous windows, two lanes per pass.
             #[cfg(target_arch = "wasm32")]
             // SAFETY: +simd128 always on; window/store indices stay in-bounds.
             unsafe {
@@ -706,14 +713,14 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
                 let two64 = f64x2_splat(18446744073709551616.0);
                 let ep = e.as_ptr();
                 let out = a.as_mut_ptr().add(i * n);
-                for (src, jbase) in [(256usize, 2usize), (511, 1)] {
+                for (src, jbase) in [(128usize, 2usize), (383, 1)] {
                     // lanes v, v+1 read e[src−v], e[src−v−1]
-                    let vmax = if src == 256 { 127 } else { 128 };
-                    let start = if src == 256 { 1 } else { 0 };
+                    let vmax = if src == 128 { 127 } else { 128 };
+                    let start = if src == 128 { 1 } else { 0 };
                     let mut v_ = start;
                     while v_ + 1 < start + vmax {
                         let raw = v128_load(ep.add(src - v_ - 1) as *const v128);
-                        let x = f64x2_neg(i64x2_shuffle::<1, 0>(raw, raw));
+                        let x = i64x2_shuffle::<1, 0>(raw, raw);
                         let q = f64x2_nearest(x);
                         let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two64));
                         let j0 = jbase + 2 * (v_ - start);
@@ -722,7 +729,7 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
                         v_ += 2;
                     }
                     while v_ < start + vmax {
-                        *out.add(jbase + 2 * (v_ - start)) = torus_u64(-e[src - v_]);
+                        *out.add(jbase + 2 * (v_ - start)) = torus_u64(e[src - v_]);
                         v_ += 1;
                     }
                 }
@@ -730,16 +737,16 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 for v_ in 1..128 {
-                    a[i * n + 2 * v_] = torus_u64(-e[256 - v_]);
+                    a[i * n + 2 * v_] = torus_u64(e[128 - v_]);
                 }
                 for v_ in 0..128 {
-                    a[i * n + 2 * v_ + 1] = torus_u64(-e[511 - v_]);
+                    a[i * n + 2 * v_ + 1] = torus_u64(e[383 - v_]);
                 }
             }
         }
         return Lwe {
             a,
-            b: torus_u64(glwe.ext(p.k)[128]),
+            b: torus_u64(-glwe.ext(p.k)[0]),
         };
     }
     for i in 0..p.k {
@@ -757,19 +764,11 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
 
 /// Key-switch an LWE under the flattened GLWE key (dim `k·N`) back to the input key (dim `n`).
 fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
-    let w = p.n + 1; // stored row length: [a | b]
     #[cfg(target_arch = "wasm32")]
     {
-        // Fused column MAC over [a|b] rows: all ℓ rows of a coordinate in one pass,
-        // body term handled by the kernel tail. Digits via the branchless offset trick
-        // (round + center in one add/shift/mask per level — no carry loop).
-        if p.ks_l == 6 && p.ks_baselog == 2 && p.n == 576 {
-            let mut ab = vec![0u64; 577];
-            ab[576] = ct.b;
-            // offset = Σ_lev (B/2)·2^(64−(lev+1)·blog) + 2^(64−ℓ·blog−1): centers every
-            // digit AND rounds the truncated tail (without the +2^51 rounding term the
-            // residual is one-sided and its bias adds coherently over the ~kN/2 active
-            // key bits — measured σ jumps to 2^60.6).
+        // Whole key-switch in one generated call: 96 blocks, in-kernel SIMD digit
+        // extraction (offset trick incl. the rounding term), vectorized body tail.
+        if p.ks_l == 6 && p.ks_baselog == 2 && p.n == 576 && ct.a.len() % 16 == 0 {
             const KOFF: u64 = {
                 let mut o = 1u64 << 51;
                 let mut lev = 0;
@@ -779,39 +778,11 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
                 }
                 o
             };
-            let mut d48 = [0i64; 96];
-            for (g, oct) in ct.a.chunks_exact(16).enumerate() {
-                // Two coordinates per pass: digit shifts/masks in i64x2 lanes, stored
-                // pair-major (the kernel's splat offsets are generated to match).
-                // SAFETY: +simd128 always on; oct has 8 elements, d48 has 48.
-                #[cfg(target_arch = "wasm32")]
-                unsafe {
-                    use core::arch::wasm32::*;
-                    let koffv = i64x2_splat(KOFF as i64);
-                    let three = i64x2_splat(3);
-                    let two = i64x2_splat(2);
-                    let ap = oct.as_ptr();
-                    let dp = d48.as_mut_ptr();
-                    for p_ in 0..8 {
-                        let v = i64x2_add(v128_load(ap.add(2 * p_) as *const v128), koffv);
-                        for lev in 0..6 {
-                            let d = i64x2_sub(v128_and(u64x2_shr(v, 62 - 2 * lev as u32), three), two);
-                            v128_store(dp.add(2 * (p_ * 6 + lev)) as *mut v128, d);
-                        }
-                    }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                for (c, aj) in oct.iter().enumerate() {
-                    let v = aj.wrapping_add(KOFF);
-                    for lev in 0..6 {
-                        let (p_, delta) = (c / 2, c % 2);
-                        d48[2 * (p_ * 6 + lev) + delta] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
-                    }
-                }
-                // SAFETY: shapes fixed above; the 96 rows of 16 coordinates are contiguous.
-                unsafe {
-                    fft_gen::ks_mac576b_x6x16(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 96 * 577), &d48);
-                }
+            let mut ab = vec![0u64; 577];
+            ab[576] = ct.b;
+            // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·576 | 96].
+            unsafe {
+                fft_gen::ks_all576(ab.as_mut_ptr(), ksk_a.as_ptr(), ct.a.as_ptr(), KOFF);
             }
             let b = ab[576];
             ab.truncate(576);
@@ -820,6 +791,8 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     }
     let mut a = vec![0u64; p.n];
     let mut b = ct.b;
+    let cpb = 16.min(ct.a.len());
+    let bstride = cpb * p.ks_l * (p.n + 1);
     for (j, aj) in ct.a.iter().enumerate() {
         let digits = decompose(*aj, p.ks_l, p.ks_baselog);
         for lev in 0..p.ks_l {
@@ -829,7 +802,10 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
             }
             let row = j * p.ks_l + lev;
             b = b.wrapping_sub((d as u64).wrapping_mul(ksk_b[row]));
-            ks_row_mac(&mut a, &ksk_a[row * w..row * w + p.n], d as u64);
+            // block layout: a-row l of block g at ksk_a[g·bstride + l·n ..]
+            let (g, l) = (j / cpb, (j % cpb) * p.ks_l + lev);
+            let off = g * bstride + l * p.n;
+            ks_row_mac(&mut a, &ksk_a[off..off + p.n], d as u64);
         }
     }
     Lwe { a, b }
