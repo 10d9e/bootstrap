@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 139723308** (@10d9e, entry 0031)
+**Current record: 132727729** (@10d9e, entry 0032)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -58,3 +58,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0029 | 2026-07-04 | @10d9e | 140295276 | -1935474 (new record) | `ca1d846` | [0029](history/entries/0029--10d9e.md) | n 576: another 8 CMux off the blind rotation (−1.36% gas) σ_lwe 2^50.25→2^50.45 … |
 | 0030 | 2026-07-04 | @10d9e | 139765254 | -530022 (new record) | `2cbe1f3` | [0030](history/entries/0030--10d9e.md) | Key-switch column tune-up: b folded into rows, branchless digits (−0.4% gas) Two… |
 | 0031 | 2026-07-04 | @10d9e | 139723308 | -41946 (new record) | `aed7f03` | [0031](history/entries/0031--10d9e.md) | First-CMux light path: the mask is still zero (−42k gas) On the first non-trivia… |
+| 0032 | 2026-07-04 | @10d9e | 132727729 | -6995579 (new record) | `3e8969a` | [0032](history/entries/0032--10d9e.md) | Negacyclic-extension accumulator: digit extraction fused into the forward FFT (−… |
