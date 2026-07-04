@@ -365,6 +365,7 @@ fn cmux_assign(
     acc: &mut GlweAcc,
     r: usize,
     ws: &mut FftWs,
+    first: bool,
 ) {
     let kp1 = p.k + 1;
     let l = p.pbs_l;
@@ -377,6 +378,27 @@ fn cmux_assign(
         // Generated straight-line MAC for the shipped shape (k+1=7, ℓ=1, M=128); the
         // i=0 variant overwrites, so the accumulator zeroing pass never runs.
         if kp1 == 7 && l == 1 && m2 == 256 {
+            if first {
+                // The accumulator mask is still all-zero: only the body component has
+                // nonzero digits — 1 forward FFT and a 1×7 MAC instead of 7 + 49.
+                decompose_rot_diff(acc.comp(6), r, base_f, &mut ws.digits[0]);
+                // SAFETY: shapes checked above (7×256 layouts).
+                unsafe {
+                    let digits: &[f64; 256] = &*(ws.digits[0].as_ptr() as *const [f64; 256]);
+                    let sp: &mut [f64; 256] =
+                        &mut *(ws.specs.as_mut_ptr().add(6 * 256) as *mut [f64; 256]);
+                    fft_gen::fwd128(digits, sp);
+                    fft_gen::mac_body7_128(
+                        ws.specs.as_ptr().add(6 * 256),
+                        ggsw.rows.as_ptr(),
+                        ws.acc.as_mut_ptr(),
+                    );
+                }
+                for oc in 0..7 {
+                    fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.comp_mut(oc));
+                }
+                return;
+            }
             for i in 0..7 {
                 decompose_rot_diff(acc.comp(i), r, base_f, &mut ws.digits[0]);
                 // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts.
@@ -406,6 +428,9 @@ fn cmux_assign(
     let offset = ws.offset;
     ws.acc.iter_mut().for_each(|x| *x = 0.0);
     for i in 0..kp1 {
+        if first && i < p.k {
+            continue; // mask components are all-zero on the first CMux
+        }
         let comp = acc.comp(i);
         if l == 1 {
             // Single-level gadget: pure-f64 digit extraction (vectorized on every target).
@@ -711,12 +736,14 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
+    let mut first = true;
     for i in 0..p.n {
         let a_tilde = mod_switch(ct.a[i], log2_2n);
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, &sk.bsk[i], &mut acc, a_tilde, &mut ws);
+        cmux_assign(p, fft, &sk.bsk[i], &mut acc, a_tilde, &mut ws, first);
+        first = false;
     }
 
     // 3. Sample-extract the constant term, then key-switch back to the input key.
