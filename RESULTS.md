@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 166736688** (@10d9e, entry 0024)
+**Current record: 152872474** (@10d9e, entry 0025)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -51,3 +51,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0022 | 2026-07-04 | @10d9e | 184223960 | -2476469 (new record) | `a391efa` | [0022](history/entries/0022--10d9e.md) | n 600→592: spend the reclaimed ks noise on a smaller LWE dimension (−1.3% gas) T… |
 | 0023 | 2026-07-04 | @10d9e | 174398412 | -9825548 (new record) | `2a8ee2b` | [0023](history/entries/0023--10d9e.md) | f64-domain accumulator: delete the u64↔f64 boundary from the hot loop (−5.3% gas… |
 | 0024 | 2026-07-04 | @10d9e | 166736688 | -7661724 (new record) | `3b5f897` | [0024](history/entries/0024--10d9e.md) | Vertical two-lane FFT: both half-size FFTs ride the SIMD lanes (−4.4% gas) Lay t… |
+| 0025 | 2026-07-04 | @10d9e | 152872474 | -13864214 (new record) | `9fc1f94` | [0025](history/entries/0025--10d9e.md) | Mega-MAC: one spectral pass per CMux, accumulators in registers (−8.3% gas) Un-f… |
