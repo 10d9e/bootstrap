@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 108266273** (@10d9e, entry 0048)
+**Current record: 108246436** (@10d9e, entry 0049)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -75,3 +75,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0046 | 2026-07-04 | @10d9e | 111993427 | -6667657 (new record) | `a37d7c6` | [0046](history/entries/0046--10d9e.md) | The key-switch was 13.4M of the 118.7M gas (11.3%): 96 blocks × 96 u64 rows × 28… |
 | 0047 | 2026-07-04 | @10d9e | 111579148 | -414279 (new record) | `7f63ab5` | [0047](history/entries/0047--10d9e.md) | Two coupled retunes that convert noise-budget slack into fewer CMuxes. (1) pbs_b… |
 | 0048 | 2026-07-04 | @10d9e | 108266273 | -3312875 (new record) | `fa3dda0` | [0048](history/entries/0048--10d9e.md) | Second halving of the key-switch modulus, 2^32 → 2^16: every MAC rides eight u16… |
+| 0049 | 2026-07-04 | @10d9e | 108246436 | -19837 (new record) | `a7a9549` | [0049](history/entries/0049--10d9e.md) | Three small independent shaves. (1) After the final CMux, sample-extract reads e… |
