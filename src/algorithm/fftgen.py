@@ -148,6 +148,56 @@ def h1_butterfly(vals, forward):
         (sub(bpr, fr), sub(bpi, fi)),
     ]
 
+def sr_fft(xs, forward):
+    """Recursive split-radix DFT over SSA values (list of (re, im) v128 names, both
+    vertical lanes transformed simultaneously). Natural-order input and output —
+    strided recursion is free symbol shuffling, no bit-reversal anywhere. Twiddles
+    are splat constants specialized by cmul_splat (1, ±i, (±1±i)/√2, generic)."""
+    n = len(xs)
+    if n == 1:
+        return xs
+    if n == 2:
+        (ar, ai), (br, bi) = xs
+        return [(add(ar, br), add(ai, bi)), (sub(ar, br), sub(ai, bi))]
+    sgn = 1.0 if forward else -1.0
+    u = sr_fft(xs[0::2], forward)
+    z = sr_fft(xs[1::4], forward)
+    zp = sr_fft(xs[3::4], forward)
+    q = n // 4
+    X = [None] * n
+    for k in range(q):
+        w1 = wexp(k, n, sgn)
+        w3 = wexp(3 * k, n, sgn)
+        t1r, t1i = cmul_splat(z[k][0], z[k][1], w1)
+        t2r, t2i = cmul_splat(zp[k][0], zp[k][1], w3)
+        ar_, ai_ = add(t1r, t2r), add(t1i, t2i)
+        dr_, di_ = sub(t1r, t2r), sub(t1i, t2i)
+        if forward:
+            br_, bi_ = di_, neg(dr_)  # b = −i·(t1 − t2)
+        else:
+            br_, bi_ = neg(di_), dr_  # b = +i·(t1 − t2)
+        X[k] = (add(u[k][0], ar_), add(u[k][1], ai_))
+        X[k + 2 * q] = (sub(u[k][0], ar_), sub(u[k][1], ai_))
+        X[k + q] = (add(u[k + q][0], br_), add(u[k + q][1], bi_))
+        X[k + 3 * q] = (sub(u[k + q][0], br_), sub(u[k + q][1], bi_))
+    return X
+
+def emit_cross_ssa(X, forward, dst_re="nre", dst_im="nim"):
+    """Final radix-2 stage across the lanes, reading the split-radix SSA outputs
+    directly (no slot buffer): bins (t, t+1) and (t+64, t+65) per pair."""
+    sgn = 1.0 if forward else -1.0
+    for t in range(0, HALF, 2):
+        w = [wexp(t + u_, 2 * HALF, sgn) for u_ in (0, 1)]
+        v0r, v0i = X[t]
+        v1r, v1i = X[t + 1]
+        er = v(); emit(f"    let {er} = i64x2_shuffle::<0, 2>({v0r}, {v1r});")
+        orr = v(); emit(f"    let {orr} = i64x2_shuffle::<1, 3>({v0r}, {v1r});")
+        ei = v(); emit(f"    let {ei} = i64x2_shuffle::<0, 2>({v0i}, {v1i});")
+        oi = v(); emit(f"    let {oi} = i64x2_shuffle::<1, 3>({v0i}, {v1i});")
+        br, bi = cmul_const(orr, oi, w[0], w[1])
+        store(dst_re, t, add(er, br)); store(dst_im, t, add(ei, bi))
+        store(dst_re, t + HALF, sub(er, br)); store(dst_im, t + HALF, sub(ei, bi))
+
 def emit_vstages(forward, skip_h1=False):
     """Radix-4 stages of the two half-size (M=64) FFTs, lanes = (t, t+64),
     identical splat twiddles in both lanes: pure vertical SIMD, zero shuffles.
@@ -216,34 +266,23 @@ def emit_fwd(mac_rows=None, first=False):
         emit(f"/// `{variant}` {'overwrites' if first else 'accumulates into'} the flattened accumulators.")
         emit(f"/// SAFETY: coeffs 256 f64 (integral digits); rows/accs flattened {mac_rows}×256 f64; +simd128.")
         emit(f"pub unsafe fn fwd_mac{mac_rows}_{variant}128(coeffs: &[f64; 256], rows: *const f64, accs: *mut f64) {{")
-    emit("    let mut re_buf = [0.0f64; 128];")
-    emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let mut nre_buf = [0.0f64; 128];")
     emit("    let mut nim_buf = [0.0f64; 128];")
-    emit("    let re = re_buf.as_mut_ptr();")
-    emit("    let im = im_buf.as_mut_ptr();")
     emit("    let nre = nre_buf.as_mut_ptr();")
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit("    let coeffs = coeffs.as_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
-    # Pack fused with the h=1 stage: each stage-1 butterfly consumes the 4 packed slot
-    # values in registers — the packed slots are never stored.
-    for q in range(HALF // 4):
-        vals = []
-        for t in range(4 * q, 4 * q + 4):
-            r = rev6(t)
-            tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
-            v0 = load("coeffs", 4 * r)
-            v1 = load("coeffs", 4 * r + 2)
-            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
-            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
-            vals.append(cmul_const(cr, ci, tw[0], tw[1]))
-        outs = h1_butterfly(vals, forward=True)
-        for idx, out_pair in enumerate(outs):
-            store("re", 2 * (4 * q + idx), out_pair[0])
-            store("im", 2 * (4 * q + idx), out_pair[1])
-    emit_vstages(forward=True, skip_h1=True)
-    emit_cross(forward=True)
+    # Natural-order pack straight into the split-radix SSA transform.
+    xs = []
+    for t in range(HALF):
+        tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
+        v0 = load("coeffs", 4 * t)
+        v1 = load("coeffs", 4 * t + 2)
+        cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
+        ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
+        xs.append(cmul_const(cr, ci, tw[0], tw[1]))
+    X = sr_fft(xs, forward=True)
+    emit_cross_ssa(X, forward=True)
     # Conjugate-pair untangle: spec[k] = e + p, spec[M−1−k] = conj(e − p) with
     # e = ½(c_k + conj c_{M−1−k}), p = ω'_k·(c_k − conj c_{M−1−k}), ω' = −i·ω/2 folded
     # into the constant — each pair computed once, both outputs stored.
@@ -307,12 +346,8 @@ def emit_fwd_ext(negated):
     emit(f"/// SAFETY: ext 512 f64 ([−acc|acc]); rot points into ext with 256 readable; +simd128.")
     emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, rot: *const f64, base: f64, spec: &mut [f64; 256]) {{")
     emit("    let spec = spec.as_mut_ptr();")
-    emit("    let mut re_buf = [0.0f64; 128];")
-    emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let mut nre_buf = [0.0f64; 128];")
     emit("    let mut nim_buf = [0.0f64; 128];")
-    emit("    let re = re_buf.as_mut_ptr();")
-    emit("    let im = im_buf.as_mut_ptr();")
     emit("    let nre = nre_buf.as_mut_ptr();")
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
@@ -320,32 +355,26 @@ def emit_fwd_ext(negated):
         emit("    let basev = f64x2_splat(-base); // digit sign flip folded into the scale")
     else:
         emit("    let basev = f64x2_splat(base);")
-    for q in range(HALF // 4):
-        vals = []
-        for t in range(4 * q, 4 * q + 4):
-            r = rev6(t)
-            tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
-            digs = []
-            for half_ in (0, 2):
-                rv = load("rot", 4 * r + half_)
-                cv = load("ext", 256 + 4 * r + half_)
-                # Torus-scale accumulator: (rot − c) IS the mod-1-able value, no ·2^-64.
-                # r ≥ N variant: digit input is −(w+c); d(−x) = −d(x), and the negation
-                # is folded into the (−base) scale constant — zero extra ops.
-                op = "f64x2_add" if negated else "f64x2_sub"
-                t0 = v(); emit(f"    let {t0} = {op}({rv}, {cv});")
-                y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
-                d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
-                digs.append(d)
-            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
-            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
-            vals.append(cmul_const(cr, ci, tw[0], tw[1]))
-        outs = h1_butterfly(vals, forward=True)
-        for idx2, out_pair in enumerate(outs):
-            store("re", 2 * (4 * q + idx2), out_pair[0])
-            store("im", 2 * (4 * q + idx2), out_pair[1])
-    emit_vstages(forward=True, skip_h1=True)
-    emit_cross(forward=True)
+    xs = []
+    for t in range(HALF):
+        tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
+        digs = []
+        for half_ in (0, 2):
+            rv = load("rot", 4 * t + half_)
+            cv = load("ext", 256 + 4 * t + half_)
+            # Torus-scale accumulator: (rot − c) IS the mod-1-able value, no ·2^-64.
+            # r ≥ N variant: digit input is −(w+c); d(−x) = −d(x), and the negation
+            # is folded into the (−base) scale constant — zero extra ops.
+            op = "f64x2_add" if negated else "f64x2_sub"
+            t0 = v(); emit(f"    let {t0} = {op}({rv}, {cv});")
+            y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
+            d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
+            digs.append(d)
+        cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
+        ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
+        xs.append(cmul_const(cr, ci, tw[0], tw[1]))
+    X = sr_fft(xs, forward=True)
+    emit_cross_ssa(X, forward=True)
     emit("    let half_c = f64x2_splat(0.5f64);")
     for k in range(0, HALF, 2):
         kb = M - 2 - k
@@ -407,34 +436,24 @@ def emit_fwd7_mac(kp1):
         emit(f"    {{")
         emit(f"    let rot = exts[{comp}].add(rot_off);")
         emit(f"    let cbase = exts[{comp}].add(c_off);")
-        emit(f"    let mut re_buf = [0.0f64; 128];")
-        emit(f"    let mut im_buf = [0.0f64; 128];")
-        emit(f"    let re = re_buf.as_mut_ptr();")
-        emit(f"    let im = im_buf.as_mut_ptr();")
         emit(f"    let nre = nre{comp}_buf.as_mut_ptr();")
         emit(f"    let nim = nim{comp}_buf.as_mut_ptr();")
-        for q in range(HALF // 4):
-            vals = []
-            for t in range(4 * q, 4 * q + 4):
-                r = rev6(t)
-                tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
-                digs = []
-                for half_ in (0, 2):
-                    rv = load("rot", 4 * r + half_)
-                    cv = load("cbase", 4 * r + half_)
-                    t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
-                    y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
-                    d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
-                    digs.append(d)
-                cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
-                ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
-                vals.append(cmul_const(cr, ci, tw[0], tw[1]))
-            outs = h1_butterfly(vals, forward=True)
-            for idx2, op_ in enumerate(outs):
-                store("re", 2 * (4 * q + idx2), op_[0])
-                store("im", 2 * (4 * q + idx2), op_[1])
-        emit_vstages(forward=True, skip_h1=True)
-        emit_cross(forward=True)
+        xs = []
+        for t in range(HALF):
+            tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
+            digs = []
+            for half_ in (0, 2):
+                rv = load("rot", 4 * t + half_)
+                cv = load("cbase", 4 * t + half_)
+                t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
+                y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
+                d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
+                digs.append(d)
+            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
+            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
+            xs.append(cmul_const(cr, ci, tw[0], tw[1]))
+        X = sr_fft(xs, forward=True)
+        emit_cross_ssa(X, forward=True)
         emit(f"    }}")
     # merged conj-pair untangle + dual-group MAC
     emit(f"    // ---- merged untangle + MAC: pair (k, kb) feeds both bin groups ----")
@@ -505,55 +524,41 @@ def emit_inv(upper_only=False, overwrite=False):
         emit("/// accumulator: `out[256+j] += coeff_j`, `out[j] -= coeff_j` — both copies kept")
         emit("/// current so the forward can read any rotation as one contiguous window.")
         emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 512]) {")
-    emit("    let mut re_buf = [0.0f64; 128];")
-    emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let mut nre_buf = [0.0f64; 128];")
     emit("    let mut nim_buf = [0.0f64; 128];")
-    emit("    let re = re_buf.as_mut_ptr();")
-    emit("    let im = im_buf.as_mut_ptr();")
     emit("    let nre = nre_buf.as_mut_ptr();")
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit("    let spec = spec.as_ptr();")
     emit("    let out = out.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let half_c = f64x2_splat(0.5f64);")
-    # Conjugate-pair omega-manip fused with the h=1 stage. Pair k produces the slot
-    # values for t = rev6(k/2) and 63−t; slot partners of butterfly q live exactly in
-    # butterfly 15−q, so processing butterfly pairs (q, 15−q) keeps every omega output
-    # in registers until it is consumed — nothing is stored before stage 2.
-    for q in range(8):
-        vals_a = {}
-        vals_b = {}
-        for t in range(4 * q, 4 * q + 4):
-            k = 2 * rev6(t)
-            kb = M - 2 - k
-            om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
-            oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
-            skr, ski = load("spec", k), load("spec", M + k)
-            rr, ri = load("spec", kb), load("spec", M + kb)
-            smr = revlanes(rr)
-            smi = revlanes(ri)
-            ur = add(skr, smr)
-            ui = sub(ski, smi)
-            wr = sub(skr, smr)
-            wi = add(ski, smi)
-            pr, pi = cmul_const(wr, wi, oip[0], oip[1])
-            hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
-            hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
-            vals_a[t] = (add(hur, pr), add(hui, pi))           # slot t
-            br_ = sub(hur, pr)
-            bi_ = sub(hui, pi)
-            obr = revlanes(br_)
-            obi = neg(revlanes(bi_))
-            vals_b[63 - t] = (obr, obi)                        # slot 63−t
-        for base, vals in ((4 * q, vals_a), (4 * (15 - q), vals_b)):
-            quad = [vals[base + i] for i in range(4)]
-            outs = h1_butterfly(quad, forward=False)
-            for idx, out_pair in enumerate(outs):
-                store("re", 2 * (base + idx), out_pair[0])
-                store("im", 2 * (base + idx), out_pair[1])
-    emit_vstages(forward=False, skip_h1=True)
-    emit_cross(forward=False)
+    # Conjugate-pair omega-manip feeding the split-radix inverse directly in SSA:
+    # pair k produces xs[k/2] (bins k, k+1) and xs[63−k/2] (bins 126−k, 127−k) — no
+    # bit-reversed scatter, no slot buffer, no separate stage passes.
+    xs = [None] * HALF
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k
+        om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+        oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
+        skr, ski = load("spec", k), load("spec", M + k)
+        rr, ri = load("spec", kb), load("spec", M + kb)
+        smr = revlanes(rr)
+        smi = revlanes(ri)
+        ur = add(skr, smr)
+        ui = sub(ski, smi)
+        wr = sub(skr, smr)
+        wi = add(ski, smi)
+        pr, pi = cmul_const(wr, wi, oip[0], oip[1])
+        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+        xs[k // 2] = (add(hur, pr), add(hui, pi))
+        br_ = sub(hur, pr)
+        bi_ = sub(hui, pi)
+        obr = revlanes(br_)
+        obi = neg(revlanes(bi_))
+        xs[kb // 2] = (obr, obi)
+    X = sr_fft(xs, forward=False)
+    emit_cross_ssa(X, forward=False)
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
         un = [w.conjugate() / M for w in tw]
