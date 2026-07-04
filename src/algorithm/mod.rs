@@ -30,7 +30,7 @@ use fft::{fma, NegacyclicFft};
 // Internal ciphertext types
 // ---------------------------------------------------------------------------
 
-/// GLWE ciphertext: `k` mask polynomials + a body, degree `<N`.
+/// GLWE ciphertext: `k` mask polynomials + a body, degree `<N` (keygen side, exact torus).
 #[derive(Clone)]
 struct Glwe {
     mask: Vec<Vec<u64>>,
@@ -38,13 +38,6 @@ struct Glwe {
 }
 
 impl Glwe {
-    fn trivial(k: usize, body: Vec<u64>) -> Self {
-        let n = body.len();
-        Glwe {
-            mask: vec![vec![0u64; n]; k],
-            body,
-        }
-    }
     fn comp(&self, i: usize) -> &[u64] {
         if i < self.mask.len() {
             &self.mask[i]
@@ -53,6 +46,45 @@ impl Glwe {
         }
     }
     fn comp_mut(&mut self, i: usize) -> &mut [u64] {
+        if i < self.mask.len() {
+            &mut self.mask[i]
+        } else {
+            &mut self.body
+        }
+    }
+}
+
+/// Blind-rotation accumulator: the same GLWE, carried in **f64** (q-scale, unreduced).
+///
+/// The bootstrap only ever needs the accumulator's *top* `pbs_baselog+1` bits exactly
+/// (gadget digit extraction) plus one final mod-q read-out. An f64 coefficient keeps 52
+/// significant bits while the unreduced magnitude random-walks to ~2^90, so its
+/// quantization error stays ~2^38 in q-scale — ~19 bits below the 2^57 output-noise
+/// floor. Carrying the accumulator in f64 deletes the entire u64↔f64 boundary from the
+/// hot loop: the inverse FFT accumulates with plain vector adds (no mod-q reduce, no
+/// f64→i64 converts, no scalar lane extracts) and the forward twist-pack consumes digits
+/// that are already f64.
+struct GlweAcc {
+    mask: Vec<Vec<f64>>,
+    body: Vec<f64>,
+}
+
+impl GlweAcc {
+    fn trivial(k: usize, body: Vec<f64>) -> Self {
+        let n = body.len();
+        GlweAcc {
+            mask: vec![vec![0.0f64; n]; k],
+            body,
+        }
+    }
+    fn comp(&self, i: usize) -> &[f64] {
+        if i < self.mask.len() {
+            &self.mask[i]
+        } else {
+            &self.body
+        }
+    }
+    fn comp_mut(&mut self, i: usize) -> &mut [f64] {
         if i < self.mask.len() {
             &mut self.mask[i]
         } else {
@@ -71,10 +103,11 @@ struct GgswFourier {
 /// Reusable scratch buffers for the blind-rotation hot loop (no allocation per CMux). Spectra
 /// are split-format `[re(M) | im(M)]`, length `2M`.
 struct FftWs {
-    digits: Vec<Vec<i64>>, // pbs_l × N
+    digits: Vec<Vec<f64>>, // pbs_l × N (gadget digits, integral values carried as f64)
+    diff: Vec<u64>,        // N (generic-path rotated-diff scratch)
     spec: Vec<f64>,        // 2·(N/2)
     acc: Vec<f64>,         // flattened (k+1) × 2·(N/2)
-    offset: u64,           // branchless-decomposition rounding bias
+    offset: u64,           // branchless-decomposition rounding bias (generic path)
 }
 
 impl FftWs {
@@ -85,7 +118,8 @@ impl FftWs {
             offset = offset.wrapping_add((1u64 << (p.pbs_baselog - 1)) << (64 - (i + 1) * p.pbs_baselog));
         }
         FftWs {
-            digits: vec![vec![0i64; p.poly]; p.pbs_l],
+            digits: vec![vec![0.0f64; p.poly]; p.pbs_l],
+            diff: vec![0u64; p.poly],
             spec: vec![0.0; 2 * m],
             acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
@@ -322,7 +356,7 @@ fn cmux_assign(
     p: &Params,
     fft: &NegacyclicFft,
     ggsw: &GgswFourier,
-    acc: &mut Glwe,
+    acc: &mut GlweAcc,
     r: usize,
     ws: &mut FftWs,
 ) {
@@ -330,24 +364,20 @@ fn cmux_assign(
     let l = p.pbs_l;
     let m2 = 2 * fft.spectrum_len();
     let baselog = p.pbs_baselog;
-    let base = 1u64 << baselog;
-    let mask = base - 1;
-    let half = (base >> 1) as i64;
-    let offset = ws.offset;
+    let base_f = (1u64 << baselog) as f64;
 
     #[cfg(target_arch = "wasm32")]
     {
         // Generated straight-line MAC for the shipped shape (k+1=7, ℓ=1, M=128); the
         // i=0 variant overwrites, so the accumulator zeroing pass never runs.
         if kp1 == 7 && l == 1 && m2 == 256 {
-            let shift = 64 - baselog;
             for i in 0..7 {
-                decompose_rot_diff(acc.comp(i), r, offset, shift, mask, half, &mut ws.digits[0]);
+                decompose_rot_diff(acc.comp(i), r, base_f, &mut ws.digits[0]);
                 // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts. The
                 // forward FFT is fused with the row MAC — the digit spectrum never
                 // materializes; i=0 overwrites the accumulators (no zeroing pass).
                 unsafe {
-                    let digits: &[i64; 256] = &*(ws.digits[0].as_ptr() as *const [i64; 256]);
+                    let digits: &[f64; 256] = &*(ws.digits[0].as_ptr() as *const [f64; 256]);
                     let rows = ggsw.rows.as_ptr().add(i * 7 * 256);
                     if i == 0 {
                         fft_gen::fwd_mac7_first128(digits, rows, ws.acc.as_mut_ptr());
@@ -363,17 +393,29 @@ fn cmux_assign(
         }
     }
 
+    let base = 1u64 << baselog;
+    let mask = base - 1;
+    let half = (base >> 1) as i64;
+    let offset = ws.offset;
     ws.acc.iter_mut().for_each(|x| *x = 0.0);
     for i in 0..kp1 {
         let comp = acc.comp(i);
-        // Branchless gadget decomposition (offset trick) of the rotated difference:
-        // digit = (((X^r·c)[j] − c[j] + offset) >> shift & mask) − B/2, no temporaries.
-        for lev in 0..l {
-            let shift = 64 - (lev as u32 + 1) * baselog;
-            decompose_rot_diff(comp, r, offset, shift, mask, half, &mut ws.digits[lev]);
+        if l == 1 {
+            // Single-level gadget: pure-f64 digit extraction (vectorized on every target).
+            decompose_rot_diff(comp, r, base_f, &mut ws.digits[0]);
+        } else {
+            // Generic shapes: rebuild the rotated difference mod q in u64 from the f64
+            // accumulator, then the usual branchless multi-level digit extraction.
+            rot_diff_u64(comp, r, &mut ws.diff);
+            for lev in 0..l {
+                let shift = 64 - (lev as u32 + 1) * baselog;
+                for (d, &v) in ws.digits[lev].iter_mut().zip(ws.diff.iter()) {
+                    *d = ((((v.wrapping_add(offset) >> shift) & mask) as i64) - half) as f64;
+                }
+            }
         }
         for j in 0..l {
-            fft.forward_signed_into(&ws.digits[j], &mut ws.spec);
+            fft.forward_digits_into(&ws.digits[j], &mut ws.spec);
             let row = (i * l + j) * kp1 * m2;
             for oc in 0..kp1 {
                 fma(
@@ -389,47 +431,56 @@ fn cmux_assign(
     }
 }
 
-/// Gadget digits (one level) of `X^r·src − src` without materializing either intermediate:
-/// the negacyclic rotation splits into two contiguous regions (`X^{n+r'} = −X^{r'}`), each a
-/// straight vectorizable loop over `src`.
+/// Mod-q read-out of one f64 accumulator coefficient: `x mod 2^64`, centered, as `u64`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn decompose_rot_diff(
-    src: &[u64],
-    r: usize,
-    offset: u64,
-    shift: u32,
-    mask: u64,
-    half: i64,
-    dst: &mut [i64],
-) {
+fn torus_u64(x: f64) -> u64 {
+    const TWO64: f64 = 18446744073709551616.0; // 2^64
+    const INV64: f64 = 5.421010862427522e-20; // 2^-64
+    let q = (x * INV64).round_ties_even();
+    (x - q * TWO64).round_ties_even() as i64 as u64
+}
+
+/// Generic-path helper: `dst[j] = (X^r·src − src)[j] mod q` in u64, from the f64 accumulator.
+fn rot_diff_u64(src: &[f64], r: usize, dst: &mut [u64]) {
     let n = src.len();
-    if r < n {
-        // rot[j] = −src[n−r+j] for j<r ; src[j−r] for j≥r
-        decomp_region::<true>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
-        decomp_region::<false>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
-    } else {
-        let r = r - n;
-        // rot[j] = src[n−r'+j] for j<r' ; −src[j−r'] for j≥r'
-        decomp_region::<false>(&src[n - r..], &src[..r], &mut dst[..r], offset, shift, mask, half);
-        decomp_region::<true>(&src[..n - r], &src[r..], &mut dst[r..], offset, shift, mask, half);
+    for (jout, d) in dst.iter_mut().enumerate() {
+        let (jsrc, negf) = if r < n {
+            if jout < r { (n - r + jout, true) } else { (jout - r, false) }
+        } else {
+            let rr = r - n;
+            if jout < rr { (n - rr + jout, false) } else { (jout - rr, true) }
+        };
+        let rotv = if negf { -src[jsrc] } else { src[jsrc] };
+        *d = torus_u64(rotv).wrapping_sub(torus_u64(src[jout]));
     }
 }
 
-/// One contiguous region of the rotated-diff digit extraction:
-/// `dst[i] = ((±rot[i] − c[i] + offset) >> shift & mask) − half` (`NEG` selects the sign
-/// of the wrapped-around rotation region). Pure elementwise u64 ops — two `i64x2` lanes
-/// per iteration in the scored build, scalar elsewhere.
+/// Single-level gadget digits of `X^r·src − src`, entirely in f64: the digit of a torus
+/// value `x` is `round(frac(x·2^-64)·B)` — a mod-1 reduce and a scale-round, all vector
+/// ops, no integer conversion anywhere. The negacyclic rotation splits into two
+/// contiguous regions (`X^{n+r'} = −X^{r'}`), each a straight vectorizable loop.
 #[inline]
-fn decomp_region<const NEG: bool>(
-    rot: &[u64],
-    c: &[u64],
-    dst: &mut [i64],
-    offset: u64,
-    shift: u32,
-    mask: u64,
-    half: i64,
-) {
+fn decompose_rot_diff(src: &[f64], r: usize, base: f64, dst: &mut [f64]) {
+    let n = src.len();
+    if r < n {
+        // rot[j] = −src[n−r+j] for j<r ; src[j−r] for j≥r
+        decomp_region::<true>(&src[n - r..], &src[..r], &mut dst[..r], base);
+        decomp_region::<false>(&src[..n - r], &src[r..], &mut dst[r..], base);
+    } else {
+        let r = r - n;
+        // rot[j] = src[n−r'+j] for j<r' ; −src[j−r'] for j≥r'
+        decomp_region::<false>(&src[n - r..], &src[..r], &mut dst[..r], base);
+        decomp_region::<true>(&src[..n - r], &src[r..], &mut dst[r..], base);
+    }
+}
+
+/// One contiguous region of the rotated-diff digit extraction, pure f64:
+/// `dst[i] = round(frac((±rot[i] − c[i])·2^-64)·B)` (`NEG` selects the wrapped region's
+/// sign). Two f64x2 lanes per iteration in the scored build, NEON on aarch64,
+/// scalar elsewhere.
+#[inline]
+fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base: f64) {
+    const INV64: f64 = 5.421010862427522e-20; // 2^-64
     let len = dst.len();
     #[cfg(target_arch = "wasm32")]
     {
@@ -439,50 +490,84 @@ fn decomp_region<const NEG: bool>(
             let rp = rot.as_ptr();
             let cp = c.as_ptr();
             let dp = dst.as_mut_ptr();
-            let offv = i64x2_splat(offset as i64);
-            let maskv = i64x2_splat(mask as i64);
-            let halfv = i64x2_splat(half);
+            let invv = f64x2_splat(INV64);
+            let basev = f64x2_splat(base);
             let chunks = len / 2;
             for k in 0..chunks {
                 let o = k * 2;
                 let mut rv = v128_load(rp.add(o) as *const v128);
                 if NEG {
-                    rv = i64x2_neg(rv);
+                    rv = f64x2_neg(rv);
                 }
                 let cv = v128_load(cp.add(o) as *const v128);
-                let t = i64x2_add(i64x2_sub(rv, cv), offv);
-                let t = u64x2_shr(t, shift);
-                let t = i64x2_sub(v128_and(t, maskv), halfv);
-                v128_store(dp.add(o) as *mut v128, t);
+                let t = f64x2_mul(f64x2_sub(rv, cv), invv);
+                let y = f64x2_sub(t, f64x2_nearest(t));
+                v128_store(dp.add(o) as *mut v128, f64x2_nearest(f64x2_mul(y, basev)));
             }
             for i in chunks * 2..len {
-                let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
-                dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
+                let rv = if NEG { -rot[i] } else { rot[i] };
+                let t = (rv - c[i]) * INV64;
+                let y = t - t.round_ties_even();
+                dst[i] = (y * base).round_ties_even();
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; slices have length ≥ len.
+        unsafe {
+            use std::arch::aarch64::*;
+            let rp = rot.as_ptr();
+            let cp = c.as_ptr();
+            let dp = dst.as_mut_ptr();
+            let invv = vdupq_n_f64(INV64);
+            let basev = vdupq_n_f64(base);
+            let chunks = len / 2;
+            for k in 0..chunks {
+                let o = k * 2;
+                let mut rv = vld1q_f64(rp.add(o));
+                if NEG {
+                    rv = vnegq_f64(rv);
+                }
+                let cv = vld1q_f64(cp.add(o));
+                let t = vmulq_f64(vsubq_f64(rv, cv), invv);
+                let y = vsubq_f64(t, vrndnq_f64(t));
+                vst1q_f64(dp.add(o), vrndnq_f64(vmulq_f64(y, basev)));
+            }
+            for i in chunks * 2..len {
+                let rv = if NEG { -rot[i] } else { rot[i] };
+                let t = (rv - c[i]) * INV64;
+                let y = t - t.round_ties_even();
+                dst[i] = (y * base).round_ties_even();
             }
         }
         return;
     }
     #[allow(unreachable_code)]
     for i in 0..len {
-        let rv = if NEG { rot[i].wrapping_neg() } else { rot[i] };
-        dst[i] = (((rv.wrapping_sub(c[i]).wrapping_add(offset) >> shift) & mask) as i64) - half;
+        let rv = if NEG { -rot[i] } else { rot[i] };
+        let t = (rv - c[i]) * INV64;
+        let y = t - t.round_ties_even();
+        dst[i] = (y * base).round_ties_even();
     }
 }
 
-/// Extract the constant coefficient of a GLWE into an LWE under the flattened GLWE key.
-fn sample_extract(p: &Params, glwe: &Glwe) -> Lwe {
+/// Extract the constant coefficient of the f64 accumulator into an LWE under the
+/// flattened GLWE key (one mod-q read-out per coefficient, once per bootstrap).
+fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     let n = p.poly;
     let mut a = vec![0u64; p.k * n];
     for i in 0..p.k {
         let m = &glwe.mask[i];
-        a[i * n] = m[0];
+        a[i * n] = torus_u64(m[0]);
         for j in 1..n {
-            a[i * n + j] = m[n - j].wrapping_neg();
+            a[i * n + j] = torus_u64(-m[n - j]);
         }
     }
     Lwe {
         a,
-        b: glwe.body[0],
+        b: torus_u64(glwe.body[0]),
     }
 }
 
@@ -581,10 +666,14 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     let n = p.poly;
     let log2_2n = (2 * n).trailing_zeros();
 
-    // 1. Accumulator = test polynomial rotated by -b̃ (trivial GLWE).
+    // 1. Accumulator = test polynomial rotated by -b̃ (trivial GLWE), lifted to f64.
     let test = build_test_poly(p, lut);
     let b_tilde = mod_switch(ct.b, log2_2n);
-    let mut acc = Glwe::trivial(p.k, mul_monomial(&test, 2 * n - b_tilde));
+    let body: Vec<f64> = mul_monomial(&test, 2 * n - b_tilde)
+        .iter()
+        .map(|&x| (x as i64) as f64)
+        .collect();
+    let mut acc = GlweAcc::trivial(p.k, body);
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
