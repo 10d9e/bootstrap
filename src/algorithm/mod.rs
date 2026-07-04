@@ -499,7 +499,15 @@ fn cmux_assign(
             } else {
                 (256 + w_off / 2, w_off / 2 + 1)
             };
-            let (c_half, sbase) = if negated { (0, -base_f) } else { (128, base_f) };
+            // p1 − p2 = the (possibly negated) rotated diff: pos reads rot − acc;
+            // neg reads (−acc) − rot = −(rot + acc) from the mirror — the digit sign
+            // rides the operand order (round(−x) = −round(x)), so the kernels' B is
+            // a compile-time constant.
+            let (p1e, p1o, p2e, p2o) = if negated {
+                (0, 256, rot_e_off, rot_o_off)
+            } else {
+                (rot_e_off, rot_o_off, 128, 384)
+            };
             let run = |i: usize, acc: &GlweAcc, ws: &mut FftWs| {
                 let e = acc.ext(i);
                 // SAFETY: e is 512 f64; both windows stay within [0,512); spec slot i
@@ -507,7 +515,7 @@ fn cmux_assign(
                 unsafe {
                     let sp: &mut [f64; 256] =
                         &mut *(ws.specs.as_mut_ptr() as *mut [f64; 256]); // slot 0: specs is one spectrum on the gen path
-                    fft_gen::fwd_ext_a128(e.as_ptr(), rot_e_off, rot_o_off, c_half, sbase, sp);
+                    fft_gen::fwd_ext_a128(e.as_ptr(), p1e, p1o, p2e, p2o, sp);
                 }
             };
             if first {
@@ -554,10 +562,10 @@ fn cmux_assign(
                 unsafe {
                     fft_gen::fwd7_mac128(
                         exts,
-                        rot_e_off,
-                        rot_o_off,
-                        c_half,
-                        sbase,
+                        p1e,
+                        p1o,
+                        p2e,
+                        p2o,
                         ggsw.rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
                     );
