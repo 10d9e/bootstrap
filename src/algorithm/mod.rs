@@ -463,19 +463,18 @@ fn cmux_assign(
                         ws.acc.as_mut_ptr(),
                     );
                 }
-                for oc in 0..7 {
-                    let e = acc.ext_mut(oc);
-                    // SAFETY: shapes fixed above (256-spectra, 512-ext components).
-                    unsafe {
-                        let sp: &[f64; 256] =
-                            &*(ws.acc.as_ptr().add(oc * 256) as *const [f64; 256]);
-                        let o: &mut [f64; 512] = &mut *(e.as_mut_ptr() as *mut [f64; 512]);
-                        if oc < 6 {
-                            fft_gen::inv_set128(sp, o);
-                        } else {
-                            fft_gen::inv_add128(sp, o);
-                        }
-                    }
+                let exts: [*mut f64; 7] = [
+                    acc.ext_mut(0).as_mut_ptr(),
+                    acc.ext_mut(1).as_mut_ptr(),
+                    acc.ext_mut(2).as_mut_ptr(),
+                    acc.ext_mut(3).as_mut_ptr(),
+                    acc.ext_mut(4).as_mut_ptr(),
+                    acc.ext_mut(5).as_mut_ptr(),
+                    acc.ext_mut(6).as_mut_ptr(),
+                ];
+                // SAFETY: shapes fixed above; the 7 ext components are disjoint.
+                unsafe {
+                    fft_gen::inv7_first128(ws.acc.as_ptr(), exts);
                 }
                 return;
             } else {
@@ -504,29 +503,20 @@ fn cmux_assign(
                     );
                 }
             }
-            if last {
-                for oc in 0..7 {
-                    let e = acc.ext_mut(oc);
-                    // SAFETY: acc slice is 256, ext component 512 (shapes fixed above).
-                    unsafe {
-                        let sp: &[f64; 256] =
-                            &*(ws.acc.as_ptr().add(oc * 256) as *const [f64; 256]);
-                        let o: &mut [f64; 512] = &mut *(e.as_mut_ptr() as *mut [f64; 512]);
-                        fft_gen::inv_add_last128(sp, o);
-                    }
-                }
-            } else {
-                let exts: [*mut f64; 7] = [
-                    acc.ext_mut(0).as_mut_ptr(),
-                    acc.ext_mut(1).as_mut_ptr(),
-                    acc.ext_mut(2).as_mut_ptr(),
-                    acc.ext_mut(3).as_mut_ptr(),
-                    acc.ext_mut(4).as_mut_ptr(),
-                    acc.ext_mut(5).as_mut_ptr(),
-                    acc.ext_mut(6).as_mut_ptr(),
-                ];
-                // SAFETY: shapes fixed above; the 7 ext components are disjoint.
-                unsafe {
+            let exts: [*mut f64; 7] = [
+                acc.ext_mut(0).as_mut_ptr(),
+                acc.ext_mut(1).as_mut_ptr(),
+                acc.ext_mut(2).as_mut_ptr(),
+                acc.ext_mut(3).as_mut_ptr(),
+                acc.ext_mut(4).as_mut_ptr(),
+                acc.ext_mut(5).as_mut_ptr(),
+                acc.ext_mut(6).as_mut_ptr(),
+            ];
+            // SAFETY: shapes fixed above; the 7 ext components are disjoint.
+            unsafe {
+                if last {
+                    fft_gen::inv7_last128(ws.acc.as_ptr(), exts);
+                } else {
                     fft_gen::inv7_add128(ws.acc.as_ptr(), exts);
                 }
             }
