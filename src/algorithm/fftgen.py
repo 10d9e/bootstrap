@@ -692,6 +692,33 @@ KS_SCHED = [(62, 3, 2), (60, 3, 2), (58, 3, 2), (56, 3, 2), (54, 3, 2), (53, 1, 
 # declared LWE level), and the MAC rides i16x8 — eight coordinates per instruction.
 KS_SCHED16 = [(14, 3, 2), (12, 3, 2), (10, 3, 2), (8, 3, 2), (6, 3, 2), (5, 1, 1)]
 
+def emit_ks_widen(n):
+    """Unrolled u16 → u64<<48 widen of the key-switch output (the q' → q scale-back):
+    straight-line, no loop bookkeeping, 15 ops per 8 coordinates."""
+    _ctr[0] = 0
+    lines.clear()
+    npad = (n + 7) // 8 * 8
+    emit(f"/// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, {n} coords.")
+    emit(f"/// SAFETY: ab {npad} u16 readable; out {n} u64 writable; +simd128.")
+    emit(f"pub unsafe fn ks_widen{n}(ab: *const u16, out: *mut u64) {{")
+    emit(f"    let sh = 48u32;")
+    full = n // 8
+    for i in range(full):
+        o = 8 * i
+        x = v(); emit(f"    let {x} = v128_load(ab.add({o}) as *const v128);")
+        lo32 = v(); emit(f"    let {lo32} = u32x4_extend_low_u16x8({x});")
+        hi32 = v(); emit(f"    let {hi32} = u32x4_extend_high_u16x8({x});")
+        for half, src in ((0, lo32), (1, hi32)):
+            l = v(); emit(f"    let {l} = i64x2_shl(u64x2_extend_low_u32x4({src}), sh);")
+            h = v(); emit(f"    let {h} = i64x2_shl(u64x2_extend_high_u32x4({src}), sh);")
+            emit(f"    v128_store(out.add({o + 4 * half}) as *mut v128, {l});")
+            emit(f"    v128_store(out.add({o + 4 * half + 2}) as *mut v128, {h});")
+    for i in range(full * 8, n):
+        emit(f"    *out.add({i}) = (*ab.add({i}) as u64) << 48;")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ks_all16(n, levels, coords, blocks):
     """The whole key-switch in ONE kernel over q' = 2^16: an outer block loop with an
     unrolled body — in-kernel i16x8 digit extraction (offset trick incl. the tail
@@ -1157,3 +1184,4 @@ emit_inv7(7)
 emit_inv7(7, mode="first")
 emit_inv7_last_ext(7)
 emit_ks_all16(572, 6, 16, 96)
+emit_ks_widen(572)
