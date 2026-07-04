@@ -858,10 +858,10 @@ fn key_switch(p: &Params, ksk_a: &[u16], a16: &[u16], b16: u16) -> Lwe {
                 fft_gen::ks_all572_u16(ab.as_mut_ptr(), ksk_a.as_ptr(), a16.as_ptr(), GKOFF16);
             }
             let b = (ab[n8] as u64) << 48;
-            return Lwe {
-                a: ab[..p.n].iter().map(|&x| (x as u64) << 48).collect(),
-                b,
-            };
+            let mut a = vec![0u64; p.n];
+            // SAFETY: ab has n8 ≥ 572 u16; a has 572 u64.
+            unsafe { fft_gen::ks_widen572(ab.as_ptr(), a.as_mut_ptr()) };
+            return Lwe { a, b };
         }
     }
     let mut a = vec![0u16; n8];
