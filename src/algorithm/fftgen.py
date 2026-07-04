@@ -480,8 +480,10 @@ def emit_fwd7_mac(kp1):
             specsA.append((add(ur, pr), add(ui, pi)))          # 2×spec
             sbr_ = sub(ur, pr)
             sbi_ = sub(ui, pi)
-            specsB.append((revlanes(sbr_), neg(revlanes(sbi_))))
-        for grp, specs in ((k, specsA), (kb, specsB)):
+            # B-group imag carries an IMPLICIT negation (conjugate mirror) — folded
+            # into the MAC's add/sub choice below instead of an f64x2_neg here.
+            specsB.append((revlanes(sbr_), revlanes(sbi_)))
+        for grp, specs, negi in ((k, specsA, False), (kb, specsB, True)):
             for oc in range(kp1):
                 accr, acci = None, None
                 for i in range(kp1):
@@ -489,8 +491,10 @@ def emit_fwd7_mac(kp1):
                     xr, xi = specs[i]
                     yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
                     yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
-                    prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
-                    pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
+                    op_re = "f64x2_add" if negi else "f64x2_sub"
+                    op_im = "f64x2_sub" if negi else "f64x2_add"
+                    prr = v(); emit(f"    let {prr} = {op_re}(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
+                    pii = v(); emit(f"    let {pii} = {op_im}(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
                     if accr is None:
                         accr, acci = prr, pii
                     else:
