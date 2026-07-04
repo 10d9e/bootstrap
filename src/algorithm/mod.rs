@@ -184,6 +184,10 @@ struct FftWs {
     specs: Vec<f64>,       // flattened (k+1) × 2·(N/2) digit spectra (mega-MAC input)
     acc: Vec<f64>,         // flattened (k+1) × 2·(N/2)
     offset: u64,           // branchless-decomposition rounding bias (generic path)
+    /// Fused last-CMux extract output ([a(kN) | b], u16) + "the fused path ran" flag
+    /// (generated path only; the generic path extracts after the loop as before).
+    ext_out: Vec<u16>,
+    ext_done: bool,
 }
 
 impl FftWs {
@@ -212,6 +216,8 @@ impl FftWs {
             },
             acc: vec![0.0; (p.k + 1) * 2 * m],
             offset,
+            ext_out: if gen_path { vec![0u16; 6 * 256 + 1] } else { Vec::new() },
+            ext_done: false,
         }
     }
 }
@@ -569,7 +575,14 @@ fn cmux_assign(
             // SAFETY: shapes fixed above; the 7 ext components are disjoint.
             unsafe {
                 if last {
-                    fft_gen::inv7_last128(ws.acc.as_ptr(), exts);
+                    // Fused inverse + sample-extract: the mask untwist values convert
+                    // straight to u16 at the extract offsets — the final ext stores,
+                    // their reloads and the reversal shuffles all disappear.
+                    let cexts: [*const f64; 7] = [
+                        exts[0], exts[1], exts[2], exts[3], exts[4], exts[5], exts[6],
+                    ];
+                    fft_gen::inv7_last_ext128(ws.acc.as_ptr(), cexts, ws.ext_out.as_mut_ptr());
+                    ws.ext_done = true;
                 } else {
                     fft_gen::inv7_add128(ws.acc.as_ptr(), exts);
                 }
@@ -1025,8 +1038,13 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
         first = false;
     }
 
-    // 3. Sample-extract the constant term (already mod 2^16), then key-switch back
-    // to the input key in the u16 domain.
+    // 3. Sample-extract the constant term (already mod 2^16) — fused into the final
+    // CMux's inverse on the generated path — then key-switch back to the input key
+    // in the u16 domain.
+    if ws.ext_done {
+        let b16 = ws.ext_out[6 * 256];
+        return key_switch(p, &sk.ksk_a, &ws.ext_out[..6 * 256], b16);
+    }
     let (a16, b16) = sample_extract16(p, &acc);
     key_switch(p, &sk.ksk_a, &a16, b16)
 }

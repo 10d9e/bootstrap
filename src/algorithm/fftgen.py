@@ -908,6 +908,98 @@ def emit_ksmac_xb_batch(n, levels, coords):
     print("\n".join(lines))
     print()
 
+def emit_inv7_last_ext(kp1):
+    """Final-CMux inverse fused with sample-extract, all mod 2^16: for each mask
+    component the untwist output pairs (new lower-copy values old − delta) convert
+    directly to u16 at the extract's literal output offsets — the 6×256 f64 ext
+    stores, their reloads, and the reversal shuffles all disappear. The body is the
+    coeff-0 reduction feeding the b read-out. a_out: 1537 u16 ([a(kN) | b])."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused final-CMux inverse + sample-extract (mod 2^16): mask untwist values")
+    emit(f"/// convert to u16 at literal extract offsets; body = coeff-0 → b read-out.")
+    emit(f"/// SAFETY: accs {kp1}×256 f64; exts read-only 512 f64 each; a_out {6 * 256 + 1} u16; +simd128.")
+    emit("#[inline(always)]")
+    emit(f"pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; {kp1}], a_out: *mut u16) {{")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    emit("    let two16 = f64x2_splat(65536.0f64);")
+    for comp in range(kp1 - 1):
+        emit(f"    // ---- mask component {comp}: pipeline → torus_u16 at extract offsets ----")
+        emit(f"    {{")
+        emit(f"    let spec = accs.add({comp * 256});")
+        emit(f"    let out = exts[{comp}];")
+        emit("    let mut nre_buf = [0.0f64; 128];")
+        emit("    let mut nim_buf = [0.0f64; 128];")
+        emit("    let nre = nre_buf.as_mut_ptr();")
+        emit("    let nim = nim_buf.as_mut_ptr();")
+        xs = [None] * HALF
+        for k in range(0, HALF, 2):
+            kb = M - 2 - k
+            om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+            oip = [complex(0.0, 1.0) / w for w in om]
+            skr, ski = load("spec", k), load("spec", M + k)
+            rr, ri = load("spec", kb), load("spec", M + kb)
+            smr = revlanes(rr)
+            smi = revlanes(ri)
+            ur = add(skr, smr)
+            ui = sub(ski, smi)
+            wr = sub(skr, smr)
+            wi = add(ski, smi)
+            pr, pi = cmul_const(wr, wi, oip[0], oip[1])
+            xs[k // 2] = (add(ur, pr), add(ui, pi))
+            br_ = sub(ur, pr)
+            bi_ = sub(ui, pi)
+            obr = revlanes(br_)
+            obi = neg(revlanes(bi_))
+            xs[kb // 2] = (obr, obi)
+        X = sr_fft(xs, forward=False)
+        emit_cross_ssa(X, forward=False)
+        for j in range(0, M, 2):
+            tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
+            un = [w.conjugate() / (4 * M) for w in tw]
+            rv, iv = load("nre", j), load("nim", j)
+            cr, ci = cmul_const(rv, iv, un[0], un[1])
+            # new lower values: E-lo[j..j+2] = old − cr ; O-lo[j..j+2] = old − ci.
+            # extract mapping (a index base = comp·256):
+            #   E-lo[0] → a[base] NEGATED; E-lo[u≥1] → a[base + 2·(128−u)]
+            #   O-lo[u] (ext 256+u) → a[base + 2·(127−u) + 1]
+            for (reg_off, val, parity) in ((0, cr, "E"), (256, ci, "O")):
+                o0 = load("out", reg_off + j)
+                nv = sub(o0, val)
+                t = v(); emit(f"    let {t} = f64x2_sub({nv}, f64x2_nearest({nv}));")
+                q = v(); emit(f"    let {q} = f64x2_nearest(f64x2_mul({t}, two16));")
+                for lane in (0, 1):
+                    u_ = j + lane
+                    if parity == "E":
+                        if u_ == 0:
+                            # a[base] = torus(−e[0]): negate the lane value
+                            emit(f"    *a_out.add({comp * 256}) = (-(f64x2_extract_lane::<{lane}>({q})) ) as i64 as u16;")
+                            continue
+                        idx = comp * 256 + 2 * (128 - u_)
+                    else:
+                        idx = comp * 256 + 2 * (127 - u_) + 1
+                    emit(f"    *a_out.add({idx}) = f64x2_extract_lane::<{lane}>({q}) as i64 as u16;")
+        emit(f"    }}")
+    # body: coeff-0 reduction → b at a_out[kN]
+    comp = kp1 - 1
+    emit(f"    // ---- body: coeff-0 reduction → b read-out ----")
+    emit(f"    {{")
+    emit(f"    let spec = accs.add({comp * 256});")
+    emit(f"    let out = exts[{comp}];")
+    acc = load("spec", 0)
+    for o in range(2, 128, 2):
+        x = load("spec", o)
+        acc = add(acc, x)
+    emit(f"    let c0 = (f64x2_extract_lane::<0>({acc}) + f64x2_extract_lane::<1>({acc})) * 0.00390625f64;")
+    emit(f"    let e0 = *out - c0; // new E-lo[0] of the body (never stored back)")
+    emit(f"    let nb = -e0;")
+    emit(f"    let qb = nb - nb.round_ties_even();")
+    emit(f"    *a_out.add({(kp1 - 1) * 256}) = (qb * 65536.0f64).round_ties_even() as i64 as u16;")
+    emit(f"    }}")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_inv7(kp1, mode="std"):
     """All seven inverse pipelines in one kernel: one call per CMux instead of seven —
     call overhead, shadow-stack setup and constant materialization paid once.
@@ -1063,5 +1155,5 @@ emit_inv(upper_only=True)
 emit_inv(overwrite=True)
 emit_inv7(7)
 emit_inv7(7, mode="first")
-emit_inv7(7, mode="last")
+emit_inv7_last_ext(7)
 emit_ks_all16(572, 6, 16, 96)
