@@ -251,13 +251,16 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         .collect();
 
     let rows = glwe_flat.len() * params.ks_l;
-    let mut ksk_a = Vec::with_capacity(rows * params.n);
+    // Rows of length n+1: [a | b] — the fused column kernel applies the body term in
+    // its scalar tail, so the caller has no separate b loop.
+    let mut ksk_a = Vec::with_capacity(rows * (params.n + 1));
     let mut ksk_b = Vec::with_capacity(rows);
     for j in 0..glwe_flat.len() {
         for lev in 0..params.ks_l {
             let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
             let row = lwe_encrypt_raw(&params, &sk.lwe, glwe_flat[j].wrapping_mul(weight), &mut rng);
             ksk_a.extend_from_slice(&row.a);
+            ksk_a.push(row.b);
             ksk_b.push(row.b);
         }
     }
@@ -577,25 +580,52 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
 
 /// Key-switch an LWE under the flattened GLWE key (dim `k·N`) back to the input key (dim `n`).
 fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
+    let w = p.n + 1; // stored row length: [a | b]
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Fused column MAC over [a|b] rows: all ℓ rows of a coordinate in one pass,
+        // body term handled by the kernel tail. Digits via the branchless offset trick
+        // (round + center in one add/shift/mask per level — no carry loop).
+        if p.ks_l == 6 && p.ks_baselog == 2 && p.n == 576 {
+            let mut ab = vec![0u64; 577];
+            ab[576] = ct.b;
+            // offset = Σ_lev (B/2)·2^(64−(lev+1)·blog) + 2^(64−ℓ·blog−1): centers every
+            // digit AND rounds the truncated tail (without the +2^51 rounding term the
+            // residual is one-sided and its bias adds coherently over the ~kN/2 active
+            // key bits — measured σ jumps to 2^60.6).
+            const KOFF: u64 = {
+                let mut o = 1u64 << 51;
+                let mut lev = 0;
+                while lev < 6 {
+                    o = o.wrapping_add(2u64 << (64 - 2 * (lev + 1)));
+                    lev += 1;
+                }
+                o
+            };
+            for (j, aj) in ct.a.iter().enumerate() {
+                let v = aj.wrapping_add(KOFF);
+                let d6: [i64; 6] = [
+                    (((v >> 62) & 3) as i64) - 2,
+                    (((v >> 60) & 3) as i64) - 2,
+                    (((v >> 58) & 3) as i64) - 2,
+                    (((v >> 56) & 3) as i64) - 2,
+                    (((v >> 54) & 3) as i64) - 2,
+                    (((v >> 52) & 3) as i64) - 2,
+                ];
+                // SAFETY: shapes fixed above; rows for coordinate j are contiguous.
+                unsafe {
+                    fft_gen::ks_mac576b_x6(ab.as_mut_ptr(), ksk_a.as_ptr().add(j * 6 * 577), &d6);
+                }
+            }
+            let b = ab[576];
+            ab.truncate(576);
+            return Lwe { a: ab, b };
+        }
+    }
     let mut a = vec![0u64; p.n];
     let mut b = ct.b;
     for (j, aj) in ct.a.iter().enumerate() {
         let digits = decompose(*aj, p.ks_l, p.ks_baselog);
-        #[cfg(target_arch = "wasm32")]
-        {
-            // Fused column MAC: all ℓ rows of coordinate j in one accumulator pass.
-            if p.ks_l == 6 && p.n == 576 && a.len() == 576 {
-                for lev in 0..6 {
-                    b = b.wrapping_sub((digits[lev] as u64).wrapping_mul(ksk_b[j * 6 + lev]));
-                }
-                let d6: &[i64; 6] = digits[..6].try_into().unwrap();
-                // SAFETY: shapes checked; rows for coordinate j are contiguous.
-                unsafe {
-                    fft_gen::ks_mac576_x6(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 6 * 576), d6);
-                }
-                continue;
-            }
-        }
         for lev in 0..p.ks_l {
             let d = digits[lev];
             if d == 0 {
@@ -603,7 +633,7 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
             }
             let row = j * p.ks_l + lev;
             b = b.wrapping_sub((d as u64).wrapping_mul(ksk_b[row]));
-            ks_row_mac(&mut a, &ksk_a[row * p.n..(row + 1) * p.n], d as u64);
+            ks_row_mac(&mut a, &ksk_a[row * w..row * w + p.n], d as u64);
         }
     }
     Lwe { a, b }
