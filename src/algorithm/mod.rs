@@ -263,11 +263,11 @@ pub fn params() -> Params {
     // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 574,           // LWE floor at σ=2^50.50 (128.2-bit): margin bought by the base-2 ks tail level
+        n: 572,           // LWE floor at σ=2^50.50 (128.2-bit): margin bought by the base-2 ks tail level
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
-        pbs_baselog: 21,   // single-level gadget: decomp residual meets the ks noise floor
+        pbs_baselog: 22,   // single-level gadget: decomp residual meets the ks noise floor
         ks_l: 6,
         ks_baselog: 2,     // nominal; the real schedule is KS_SCHED (5×base-4 + base-2 tail)     // B=4 with ℓ=6: the ks noise is DOMINATED by the per-row key noise
                            // σ_ks = √(kN·ℓ·E[d²])·σ_lwe — every extra level adds row noise,
@@ -275,8 +275,8 @@ pub fn params() -> Params {
                            // the 2^57 floor. ℓ=5 would flood (residual σ≈2^57); ℓ=6 is the
                            // noise-minimal corner and 40% less ks gas than ℓ=10.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
-        lwe_sigma: 2.0f64.powf(50.50),
-        glwe_sigma: 2.0f64.powi(26),
+        lwe_sigma: 2.0f64.powf(50.52),
+        glwe_sigma: 2.0f64.powf(25.30),
     }
 }
 
@@ -806,12 +806,12 @@ fn key_switch(p: &Params, ksk_a: &[u32], a32: &[u32], b32: u32) -> Lwe {
     {
         // Whole key-switch in one generated call: 96 blocks, in-kernel i32x4 digit
         // extraction (offset trick incl. the rounding term), i32x4 body tail.
-        if p.ks_l == 6 && p.n == 574 && a32.len() % 16 == 0 {
+        if p.ks_l == 6 && p.n == 572 && a32.len() % 16 == 0 {
             let mut ab = vec![0u32; n4 + 1];
             ab[n4] = b32;
             // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·576 | 96].
             unsafe {
-                fft_gen::ks_all574_u32(ab.as_mut_ptr(), ksk_a.as_ptr(), a32.as_ptr(), GKOFF32);
+                fft_gen::ks_all572_u32(ab.as_mut_ptr(), ksk_a.as_ptr(), a32.as_ptr(), GKOFF32);
             }
             let b = (ab[n4] as u64) << 32;
             return Lwe {
