@@ -691,8 +691,12 @@ def emit_ksmac_xb_batch(n, levels, coords):
     emit(f"/// ([a|b] layout) in ONE accumulator pass — ab traffic amortized {coords}×.")
     emit(f"/// SAFETY: ab has {w} u64; rows has {total}·{w} contiguous u64; d has {total}; +simd128.")
     emit(f"pub unsafe fn ks_mac{n}b_x{levels}x{coords}(ab: *mut u64, rows: *const u64, d: &[i64; {total}]) {{")
+    # digits arrive pair-major from the SIMD extractor: coord c = 2p+δ, level l
+    # lives at d[2·(p·levels + l) + δ]
     for l in range(total):
-        emit(f"    let d{l} = i64x2_splat(d[{l}]);")
+        c, lev = divmod(l, levels)
+        p_, delta = divmod(c, 2)
+        emit(f"    let d{l} = i64x2_splat(d[{2 * (p_ * levels + lev) + delta}]);")
     for o in range(0, n, 2):
         av = load("ab", o)
         acc = av
@@ -703,7 +707,10 @@ def emit_ksmac_xb_batch(n, levels, coords):
         emit(f"    v128_store(ab.add({o}) as *mut v128, {acc});")
     emit(f"    let mut b = *ab.add({n});")
     for l in range(total):
-        emit(f"    b = b.wrapping_sub((d[{l}] as u64).wrapping_mul(*rows.add({l * w + n})));")
+        c_, lev_ = divmod(l, levels)
+        p2_, delta_ = divmod(c_, 2)
+        di_ = 2 * (p2_ * levels + lev_) + delta_
+        emit(f"    b = b.wrapping_sub((d[{di_}] as u64).wrapping_mul(*rows.add({l * w + n})));")
     emit(f"    *ab.add({n}) = b;")
     emit("}")
     print("\n".join(lines))
@@ -768,4 +775,4 @@ emit_inv()
 emit_inv(upper_only=True)
 emit_inv(overwrite=True)
 emit_ksmac(576)
-emit_ksmac_xb_batch(576, 6, 8)
+emit_ksmac_xb_batch(576, 6, 16)
