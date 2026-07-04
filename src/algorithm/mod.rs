@@ -261,19 +261,19 @@ pub fn params() -> Params {
     // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 576,           // LWE floor at σ=2^50.45 (128.2-bit): margin bought by the lean ks gadget
+        n: 574,           // LWE floor at σ=2^50.50 (128.2-bit): margin bought by the base-2 ks tail level
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
         pbs_baselog: 21,   // single-level gadget: decomp residual meets the ks noise floor
         ks_l: 6,
-        ks_baselog: 2,     // B=4 with ℓ=6: the ks noise is DOMINATED by the per-row key noise
+        ks_baselog: 2,     // nominal; the real schedule is KS_SCHED (5×base-4 + base-2 tail)     // B=4 with ℓ=6: the ks noise is DOMINATED by the per-row key noise
                            // σ_ks = √(kN·ℓ·E[d²])·σ_lwe — every extra level adds row noise,
                            // while the rounding residual (σ≈2^55 at 12 kept bits) stays below
                            // the 2^57 floor. ℓ=5 would flood (residual σ≈2^57); ℓ=6 is the
                            // noise-minimal corner and 40% less ks gas than ℓ=10.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
-        lwe_sigma: 2.0f64.powf(50.45),
+        lwe_sigma: 2.0f64.powf(50.50),
         glwe_sigma: 2.0f64.powi(26),
     }
 }
@@ -307,7 +307,7 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         let mut b_block = vec![0u64; blk.len() * params.ks_l];
         for (c, &keybit) in blk.iter().enumerate() {
             for lev in 0..params.ks_l {
-                let weight = 1u64 << (64 - (lev as u32 + 1) * params.ks_baselog);
+                let weight = KS_SCHED[lev].3;
                 let row = lwe_encrypt_raw(&params, &sk.lwe, keybit.wrapping_mul(weight), &mut rng);
                 ksk_a.extend_from_slice(&row.a);
                 let (p_, delta) = (c / 2, c % 2);
@@ -326,6 +326,19 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         ksk_b,
     }
 }
+
+/// Key-switch gadget schedule: five base-4 levels + one base-2 tail (11 kept bits).
+/// Row noise Σ E[d²] = 5·1.5 + 0.5 = 8 units (vs 9 for six base-4 levels) — the tail
+/// digit is {−1, 0} — while the rounding residual stays 2^52-bounded and centered.
+/// (shift, mask, center, weight) per level; shared by keygen and both decompose paths.
+const KS_SCHED: [(u32, u64, i64, u64); 6] = [
+    (62, 3, 2, 1u64 << 62),
+    (60, 3, 2, 1u64 << 60),
+    (58, 3, 2, 1u64 << 58),
+    (56, 3, 2, 1u64 << 56),
+    (54, 3, 2, 1u64 << 54),
+    (53, 1, 1, 1u64 << 53),
+];
 
 /// Raw LWE encryption of a torus value `mu` under `key` (for the key-switch key). Uses the
 /// LWE noise (the key-switch output lands under the small LWE key).
@@ -768,24 +781,25 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     {
         // Whole key-switch in one generated call: 96 blocks, in-kernel SIMD digit
         // extraction (offset trick incl. the rounding term), vectorized body tail.
-        if p.ks_l == 6 && p.ks_baselog == 2 && p.n == 576 && ct.a.len() % 16 == 0 {
+        if p.ks_l == 6 && p.n == 574 && ct.a.len() % 16 == 0 {
+            // offset = Σ_l (B_l/2)·w_l + w_last/2 (centers every digit, rounds the tail)
             const KOFF: u64 = {
-                let mut o = 1u64 << 51;
+                let mut o = KS_SCHED[5].3 >> 1;
                 let mut lev = 0;
                 while lev < 6 {
-                    o = o.wrapping_add(2u64 << (64 - 2 * (lev + 1)));
+                    o = o.wrapping_add((KS_SCHED[lev].2 as u64) << KS_SCHED[lev].0);
                     lev += 1;
                 }
                 o
             };
-            let mut ab = vec![0u64; 577];
-            ab[576] = ct.b;
-            // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·576 | 96].
+            let mut ab = vec![0u64; 575];
+            ab[574] = ct.b;
+            // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·574 | 96].
             unsafe {
-                fft_gen::ks_all576(ab.as_mut_ptr(), ksk_a.as_ptr(), ct.a.as_ptr(), KOFF);
+                fft_gen::ks_all574(ab.as_mut_ptr(), ksk_a.as_ptr(), ct.a.as_ptr(), KOFF);
             }
-            let b = ab[576];
-            ab.truncate(576);
+            let b = ab[574];
+            ab.truncate(574);
             return Lwe { a: ab, b };
         }
     }
@@ -793,10 +807,20 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
     let mut b = ct.b;
     let cpb = 16.min(ct.a.len());
     let bstride = cpb * p.ks_l * (p.n + 1);
+    const GKOFF: u64 = {
+        let mut o = KS_SCHED[5].3 >> 1;
+        let mut lev = 0;
+        while lev < 6 {
+            o = o.wrapping_add((KS_SCHED[lev].2 as u64) << KS_SCHED[lev].0);
+            lev += 1;
+        }
+        o
+    };
     for (j, aj) in ct.a.iter().enumerate() {
-        let digits = decompose(*aj, p.ks_l, p.ks_baselog);
+        let v = aj.wrapping_add(GKOFF);
         for lev in 0..p.ks_l {
-            let d = digits[lev];
+            let (sh, mask_, center, _) = KS_SCHED[lev];
+            let d = (((v >> sh) & mask_) as i64) - center;
             if d == 0 {
                 continue; // ≈1/B of digits contribute nothing — skip the whole row
             }
@@ -819,9 +843,9 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
 fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
     #[cfg(target_arch = "wasm32")]
     {
-        if a.len() == 576 && r.len() == 576 {
+        if a.len() == 574 && r.len() == 574 {
             // SAFETY: lengths checked; straight-line generated kernel for the shipped n.
-            unsafe { fft_gen::ks_mac576(a.as_mut_ptr(), r.as_ptr(), d) };
+            unsafe { fft_gen::ks_mac574(a.as_mut_ptr(), r.as_ptr(), d) };
             return;
         }
         // SAFETY: the crate is always built with +simd128.
