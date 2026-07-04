@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 127272805** (@10d9e, entry 0036)
+**Current record: 127047397** (@10d9e, entry 0037)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -63,3 +63,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0034 | 2026-07-04 | @10d9e | 130298793 | -1352442 (new record) | `984590b` | [0034](history/entries/0034--10d9e.md) | Key-switch 4-coordinate batching: ab traffic amortized 4× (−1.0% gas) One kernel… |
 | 0035 | 2026-07-04 | @10d9e | 127278507 | -3020286 (new record) | `f82c38f` | [0035](history/entries/0035--10d9e.md) | Whole forward half in one kernel: spectra never leave registers (−2.3% gas) fwd7… |
 | 0036 | 2026-07-04 | @10d9e | 127272805 | -5702 (new record) | `61c2ff1` | [0036](history/entries/0036--10d9e.md) | First/last-CMux inverse variants (−5.7k gas) inv_set128: on the first CMux the m… |
+| 0037 | 2026-07-04 | @10d9e | 127047397 | -225408 (new record) | `62b7b71` | [0037](history/entries/0037--10d9e.md) | Key-switch 8-coordinate batching (−0.18% gas) Same amortization as #31, doubled:… |
