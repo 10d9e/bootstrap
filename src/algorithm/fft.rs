@@ -263,8 +263,9 @@ impl NegacyclicFft {
         self.forward(|i| (coeffs[i] as i64) as f64)
     }
 
-    /// Allocation-free forward of signed coefficients into split-format `spec_out` (length `2M`).
-    pub fn forward_signed_into(&self, coeffs: &[i64], spec_out: &mut [f64]) {
+    /// Allocation-free forward of gadget digits (integral values carried as f64) into
+    /// split-format `spec_out` (length `2M`).
+    pub fn forward_digits_into(&self, coeffs: &[f64], spec_out: &mut [f64]) {
         let mut sc = self.scratch.borrow_mut();
         let Scratch { re, im } = &mut *sc;
         #[cfg(target_arch = "wasm32")]
@@ -272,14 +273,14 @@ impl NegacyclicFft {
             if self.m == 128 && coeffs.len() == 256 && spec_out.len() == 256 {
                 // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
                 unsafe {
-                    let c: &[i64; 256] = &*(coeffs.as_ptr() as *const [i64; 256]);
+                    let c: &[f64; 256] = &*(coeffs.as_ptr() as *const [f64; 256]);
                     let sp: &mut [f64; 256] = &mut *(spec_out.as_mut_ptr() as *mut [f64; 256]);
                     super::fft_gen::fwd128(c, sp);
                 }
                 return;
             }
         }
-        simd::twist_pack(coeffs, &self.twist_re, &self.twist_im, &self.bitrev, re, im, self.m);
+        simd::twist_pack_f64(coeffs, &self.twist_re, &self.twist_im, &self.bitrev, re, im, self.m);
         self.stages(re, im, true);
         self.untangle_forward(re, im, spec_out);
     }
@@ -304,10 +305,9 @@ impl NegacyclicFft {
         simd::untwist_reduce(re, im, &self.untwist_re, &self.untwist_im, out, m);
     }
 
-    /// Like [`inverse_into`](Self::inverse_into) but **accumulates**: `out[j] += round(coeff_j)`
-    /// (wrapping). Lets a CMux add its product straight into the accumulator with no
-    /// intermediate polynomial or separate read-modify-write pass.
-    pub fn inverse_add_into(&self, spec: &[f64], out: &mut [u64]) {
+    /// Like [`inverse_into`](Self::inverse_into) but **accumulates into the f64-domain
+    /// accumulator**: `out[j] += coeff_j`, no mod-q reduce and no float→int conversion.
+    pub fn inverse_add_into(&self, spec: &[f64], out: &mut [f64]) {
         let m = self.m;
         let mut sc = self.scratch.borrow_mut();
         let Scratch { re, im } = &mut *sc;
@@ -317,7 +317,7 @@ impl NegacyclicFft {
                 // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
                 unsafe {
                     let sp: &[f64; 256] = &*(spec.as_ptr() as *const [f64; 256]);
-                    let o: &mut [u64; 256] = &mut *(out.as_mut_ptr() as *mut [u64; 256]);
+                    let o: &mut [f64; 256] = &mut *(out.as_mut_ptr() as *mut [f64; 256]);
                     super::fft_gen::inv_add128(sp, o);
                 }
                 return;
@@ -326,7 +326,7 @@ impl NegacyclicFft {
         let (sre, sim) = spec.split_at(m);
         simd::omega_manip(sre, sim, &self.oih_re, &self.oih_im, &self.bitrev, re, im, m);
         self.stages(re, im, false);
-        simd::untwist_reduce_add(re, im, &self.untwist_re, &self.untwist_im, out, m);
+        simd::untwist_add(re, im, &self.untwist_re, &self.untwist_im, out, m);
     }
 
     /// Inverse of a spectrum back to torus coefficients (allocating; for key generation).
@@ -452,46 +452,34 @@ unsafe fn fma_avx(ar: &mut [f64], ai: &mut [f64], xr: &[f64], xi: &[f64], yr: &[
 /// radix-4 stage over a `4·h` block (quad stride `h`); `butterfly2` is one radix-2 stage.
 /// Both dispatch to NEON (aarch64) / AVX2+FMA (x86_64), else an auto-vectorized scalar form.
 mod simd {
-    /// Twist-pack the forward input: deinterleave even/odd torus coeffs, convert i64→f64, multiply
-    /// by the negacyclic twist `(tr,ti)`, and scatter to bit-reversed positions. SIMD computes two
-    /// lanes (NEON); the bit-reversed scatter is scalar lane-extract stores (write-scatter to L1 —
-    /// unlike a reversed *read*, this vectorizes the compute without a gather penalty).
+    /// Twist-pack the forward input from f64 digits: deinterleave even/odd, multiply by
+    /// the negacyclic twist `(tr,ti)`, and scatter to bit-reversed positions. No int→float
+    /// conversion — digits are already (integral) f64.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn twist_pack(coeffs: &[i64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            if m >= 2 {
-                unsafe { neon_twist_pack(coeffs, tr, ti, bitrev, re, im, m) };
-                return;
-            }
-        }
+    pub fn twist_pack_f64(coeffs: &[f64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
         #[cfg(target_arch = "wasm32")]
         {
             if m >= 2 {
-                unsafe { wasm_twist_pack(coeffs, tr, ti, bitrev, re, im, m) };
+                unsafe { wasm_twist_pack_f64(coeffs, tr, ti, bitrev, re, im, m) };
                 return;
             }
         }
         #[allow(unreachable_code)]
         for j in 0..m {
-            let cr = coeffs[2 * j] as f64;
-            let ci = coeffs[2 * j + 1] as f64;
+            let cr = coeffs[2 * j];
+            let ci = coeffs[2 * j + 1];
             let r = bitrev[j] as usize;
             re[r] = cr * tr[j] - ci * ti[j];
             im[r] = cr * ti[j] + ci * tr[j];
         }
     }
 
-    /// simd128 twist-pack. simd128 has no i64x2→f64x2 convert, so the digits are converted
-    /// with the exponent-alignment trick — `bits(x + bits(1.5·2^52)) − 1.5·2^52` — exact for
-    /// `|x| < 2^51`, which every gadget digit satisfies (|digit| ≤ B/2, baselog < 52).
+    /// simd128 twist-pack over f64 digits (no conversion, shuffle-deinterleave only).
     #[cfg(target_arch = "wasm32")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn wasm_twist_pack(coeffs: &[i64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
+    unsafe fn wasm_twist_pack_f64(coeffs: &[f64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
         use core::arch::wasm32::*;
-        let magic_i = i64x2_splat(0x4338_0000_0000_0000); // bits of 1.5·2^52
-        let magic_f = f64x2_splat(6_755_399_441_055_744.0); // 1.5·2^52
         let cp = coeffs.as_ptr();
         let rp = re.as_mut_ptr();
         let ip = im.as_mut_ptr();
@@ -500,10 +488,8 @@ mod simd {
             let o = c * 2;
             let v0 = v128_load(cp.add(2 * o) as *const v128); // {c[2o],   c[2o+1]}
             let v1 = v128_load(cp.add(2 * o + 2) as *const v128); // {c[2o+2], c[2o+3]}
-            let even = i64x2_shuffle::<0, 2>(v0, v1);
-            let odd = i64x2_shuffle::<1, 3>(v0, v1);
-            let cr = f64x2_sub(i64x2_add(even, magic_i), magic_f);
-            let ci = f64x2_sub(i64x2_add(odd, magic_i), magic_f);
+            let cr = i64x2_shuffle::<0, 2>(v0, v1);
+            let ci = i64x2_shuffle::<1, 3>(v0, v1);
             let trv = v128_load(tr.as_ptr().add(o) as *const v128);
             let tiv = v128_load(ti.as_ptr().add(o) as *const v128);
             let pr = f64x2_sub(f64x2_mul(cr, trv), f64x2_mul(ci, tiv));
@@ -516,42 +502,8 @@ mod simd {
             *ip.add(r1) = f64x2_extract_lane::<1>(pi);
         }
         for j in chunks * 2..m {
-            let cr = coeffs[2 * j] as f64;
-            let ci = coeffs[2 * j + 1] as f64;
-            let r = bitrev[j] as usize;
-            re[r] = cr * tr[j] - ci * ti[j];
-            im[r] = cr * ti[j] + ci * tr[j];
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[target_feature(enable = "neon")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn neon_twist_pack(coeffs: &[i64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
-        use std::arch::aarch64::*;
-        let cp = coeffs.as_ptr();
-        let rp = re.as_mut_ptr();
-        let ip = im.as_mut_ptr();
-        let chunks = m / 2;
-        for c in 0..chunks {
-            let o = c * 2;
-            let v = vld2q_s64(cp.add(2 * o)); // .0=[c[2o],c[2o+2]], .1=[c[2o+1],c[2o+3]]
-            let cr = vcvtq_f64_s64(v.0);
-            let ci = vcvtq_f64_s64(v.1);
-            let trv = vld1q_f64(tr.as_ptr().add(o));
-            let tiv = vld1q_f64(ti.as_ptr().add(o));
-            let pr = vfmsq_f64(vmulq_f64(cr, trv), ci, tiv);
-            let pi = vfmaq_f64(vmulq_f64(cr, tiv), ci, trv);
-            let r0 = *bitrev.get_unchecked(o) as usize;
-            let r1 = *bitrev.get_unchecked(o + 1) as usize;
-            *rp.add(r0) = vgetq_lane_f64::<0>(pr);
-            *rp.add(r1) = vgetq_lane_f64::<1>(pr);
-            *ip.add(r0) = vgetq_lane_f64::<0>(pi);
-            *ip.add(r1) = vgetq_lane_f64::<1>(pi);
-        }
-        for j in chunks * 2..m {
-            let cr = coeffs[2 * j] as f64;
-            let ci = coeffs[2 * j + 1] as f64;
+            let cr = coeffs[2 * j];
+            let ci = coeffs[2 * j + 1];
             let r = bitrev[j] as usize;
             re[r] = cr * tr[j] - ci * ti[j];
             im[r] = cr * ti[j] + ci * tr[j];
@@ -907,83 +859,56 @@ mod simd {
         }
     }
 
-    /// [`untwist_reduce`] that **accumulates** into `out` (wrapping add) instead of storing.
+    /// Untwist complex-multiply, then **f64-accumulate** into the f64-domain accumulator:
+    /// `out[2j] += re', out[2j+1] += im'` — no mod-q reduce, no conversion.
     #[inline]
-    pub fn untwist_reduce_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [u64], m: usize) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            unsafe { neon_untwist_reduce_add(re, im, ur, ui, out, m) };
-            return;
-        }
+    pub fn untwist_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [f64], m: usize) {
         #[cfg(target_arch = "wasm32")]
         {
             if m >= 2 {
-                unsafe { wasm_untwist_reduce::<true>(re, im, ur, ui, out, m) };
+                unsafe { wasm_untwist_add(re, im, ur, ui, out, m) };
                 return;
             }
         }
         #[allow(unreachable_code)]
-        {
-            let two64 = 2.0f64.powi(64);
-            let inv = 2.0f64.powi(-64);
-            let reduce = |v: f64| -> u64 {
-                let r = v - (v * inv).round_ties_even() * two64;
-                r.round_ties_even() as i64 as u64
-            };
-            for j in 0..m {
-                let cr = re[j] * ur[j] - im[j] * ui[j];
-                let ci = re[j] * ui[j] + im[j] * ur[j];
-                out[2 * j] = out[2 * j].wrapping_add(reduce(cr));
-                out[2 * j + 1] = out[2 * j + 1].wrapping_add(reduce(ci));
-            }
+        for j in 0..m {
+            let cr = re[j] * ur[j] - im[j] * ui[j];
+            let ci = re[j] * ui[j] + im[j] * ur[j];
+            out[2 * j] += cr;
+            out[2 * j + 1] += ci;
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[target_feature(enable = "neon")]
-    unsafe fn neon_untwist_reduce_add(
-        re: &[f64],
-        im: &[f64],
-        ur: &[f64],
-        ui: &[f64],
-        out: &mut [u64],
-        m: usize,
-    ) {
-        use std::arch::aarch64::*;
-        let two64 = vdupq_n_f64(2.0f64.powi(64));
-        let inv = vdupq_n_f64(2.0f64.powi(-64));
-        macro_rules! reduce {
-            ($v:expr) => {{
-                let q = vrndnq_f64(vmulq_f64($v, inv));
-                let r = vfmsq_f64($v, q, two64);
-                vreinterpretq_u64_s64(vcvtq_s64_f64(vrndnq_f64(r)))
-            }};
-        }
+    /// simd128 untwist + f64 accumulate: two spectral bins (four coefficients) per pass,
+    /// pure vector ops end to end.
+    #[cfg(target_arch = "wasm32")]
+    unsafe fn wasm_untwist_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [f64], m: usize) {
+        use core::arch::wasm32::*;
         let (rp, ip) = (re.as_ptr(), im.as_ptr());
         let (urp, uip) = (ur.as_ptr(), ui.as_ptr());
         let op = out.as_mut_ptr();
         let chunks = m / 2;
         for c in 0..chunks {
             let o = c * 2;
-            let rv = vld1q_f64(rp.add(o));
-            let iv = vld1q_f64(ip.add(o));
-            let urv = vld1q_f64(urp.add(o));
-            let uiv = vld1q_f64(uip.add(o));
-            let cr = vfmsq_f64(vmulq_f64(rv, urv), iv, uiv);
-            let ci = vfmaq_f64(vmulq_f64(rv, uiv), iv, urv);
-            // interleave the reduced pair, then wrapping-add into the existing accumulator
-            let cur = vld2q_u64(op.add(2 * o));
-            let sum = uint64x2x2_t(vaddq_u64(cur.0, reduce!(cr)), vaddq_u64(cur.1, reduce!(ci)));
-            vst2q_u64(op.add(2 * o), sum);
+            let rv = v128_load(rp.add(o) as *const v128);
+            let iv = v128_load(ip.add(o) as *const v128);
+            let urv = v128_load(urp.add(o) as *const v128);
+            let uiv = v128_load(uip.add(o) as *const v128);
+            let cr = f64x2_sub(f64x2_mul(rv, urv), f64x2_mul(iv, uiv));
+            let ci = f64x2_add(f64x2_mul(rv, uiv), f64x2_mul(iv, urv));
+            // interleave back to coefficient order and accumulate
+            let lo = i64x2_shuffle::<0, 2>(cr, ci);
+            let hi = i64x2_shuffle::<1, 3>(cr, ci);
+            let o0 = v128_load(op.add(2 * o) as *const v128);
+            v128_store(op.add(2 * o) as *mut v128, f64x2_add(o0, lo));
+            let o1 = v128_load(op.add(2 * o + 2) as *const v128);
+            v128_store(op.add(2 * o + 2) as *mut v128, f64x2_add(o1, hi));
         }
-        let two64s = 2.0f64.powi(64);
-        let invs = 2.0f64.powi(-64);
         for j in chunks * 2..m {
             let cr = re[j] * ur[j] - im[j] * ui[j];
             let ci = re[j] * ui[j] + im[j] * ur[j];
-            let red = |v: f64| (v - (v * invs).round_ties_even() * two64s).round_ties_even() as i64 as u64;
-            out[2 * j] = out[2 * j].wrapping_add(red(cr));
-            out[2 * j + 1] = out[2 * j + 1].wrapping_add(red(ci));
+            out[2 * j] += cr;
+            out[2 * j + 1] += ci;
         }
     }
 
@@ -1599,13 +1524,13 @@ mod tests {
     fn timing() {
         use std::time::Instant;
         let f = NegacyclicFft::new(1024); // N=1024, M=512 (our bootstrap size)
-        let coeffs: Vec<i64> = (0..1024i64).map(|j| (j.wrapping_mul(2654435761) >> 20) & 0xffff).collect();
+        let coeffs: Vec<f64> = (0..1024i64).map(|j| ((j.wrapping_mul(2654435761) >> 20) & 0xffff) as f64).collect();
         let mut spec = vec![0.0f64; 1024];
         let mut out = vec![0u64; 1024];
         let iters = 200_000;
         let t0 = Instant::now();
         for _ in 0..iters {
-            f.forward_signed_into(std::hint::black_box(&coeffs), &mut spec);
+            f.forward_digits_into(std::hint::black_box(&coeffs), &mut spec);
             std::hint::black_box(&spec);
         }
         let fwd = t0.elapsed().as_nanos() as f64 / iters as f64;

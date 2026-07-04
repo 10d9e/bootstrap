@@ -152,32 +152,28 @@ def emit_fwd(mac_rows=None, first=False):
     _ctr[0] = 0
     lines.clear()
     if mac_rows is None:
-        emit("/// Forward transform of gadget digits: twist-pack (magic i64→f64, |x|<2^51),")
-        emit("/// DIT stages, negacyclic untangle into split-format `spec` (length 2M).")
-        emit("pub unsafe fn fwd128(coeffs: &[i64; 256], spec: &mut [f64; 256]) {")
+        emit("/// Forward transform of gadget digits (integral values carried as f64):")
+        emit("/// twist-pack, DIT stages, negacyclic untangle into split-format `spec` (length 2M).")
+        emit("pub unsafe fn fwd128(coeffs: &[f64; 256], spec: &mut [f64; 256]) {")
         emit("    let spec = spec.as_mut_ptr();")
     else:
         variant = "first" if first else "add"
         emit(f"/// Forward FFT fused with the {mac_rows}-row MAC: the untangled spectrum never")
         emit(f"/// materializes — each spectral pair feeds the row MACs in SSA.")
         emit(f"/// `{variant}` {'overwrites' if first else 'accumulates into'} the flattened accumulators.")
-        emit(f"/// SAFETY: coeffs 256 i64; rows/accs flattened {mac_rows}×256 f64; +simd128.")
-        emit(f"pub unsafe fn fwd_mac{mac_rows}_{variant}128(coeffs: &[i64; 256], rows: *const f64, accs: *mut f64) {{")
+        emit(f"/// SAFETY: coeffs 256 f64 (integral digits); rows/accs flattened {mac_rows}×256 f64; +simd128.")
+        emit(f"pub unsafe fn fwd_mac{mac_rows}_{variant}128(coeffs: &[f64; 256], rows: *const f64, accs: *mut f64) {{")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let re = re_buf.as_mut_ptr();")
     emit("    let im = im_buf.as_mut_ptr();")
     emit("    let coeffs = coeffs.as_ptr();")
-    emit("    let magic_i = i64x2_splat(0x4338_0000_0000_0000);")
-    emit(f"    let magic_f = f64x2_splat({fl(6755399441055744.0)});")
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
         v0 = load("coeffs", 2 * j)
         v1 = load("coeffs", 2 * j + 2)
-        ev = v(); emit(f"    let {ev} = i64x2_shuffle::<0, 2>({v0}, {v1});")
-        od = v(); emit(f"    let {od} = i64x2_shuffle::<1, 3>({v0}, {v1});")
-        cr = v(); emit(f"    let {cr} = f64x2_sub(i64x2_add({ev}, magic_i), magic_f);")
-        ci = v(); emit(f"    let {ci} = f64x2_sub(i64x2_add({od}, magic_i), magic_f);")
+        cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
+        ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
         pr, pi = cmul_const(cr, ci, tw[0], tw[1])
         r0, r1 = rev(j), rev(j + 1)
         emit(f"    *re.add({r0}) = f64x2_extract_lane::<0>({pr});")
@@ -224,10 +220,10 @@ def emit_fwd(mac_rows=None, first=False):
 def emit_inv():
     _ctr[0] = 0
     lines.clear()
-    emit("/// Inverse of split-format `spec` accumulated into torus coefficients:")
-    emit("/// `out[j] += round(coeff_j)` (wrapping). omega-manip, inverse DIT stages,")
-    emit("/// untwist + mod-2^64 reduce (ties-even, matching f64x2_nearest).")
-    emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [u64; 256]) {")
+    emit("/// Inverse of split-format `spec` accumulated into the f64-domain accumulator:")
+    emit("/// `out[j] += coeff_j` — no mod-q reduce, no f64→int convert. The accumulator's")
+    emit("/// f64 quantization error stays ≥17 bits below the output-noise floor.")
+    emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 256]) {")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let re = re_buf.as_mut_ptr();")
@@ -254,21 +250,18 @@ def emit_inv():
         emit(f"    *im.add({r0}) = f64x2_extract_lane::<0>({outi});")
         emit(f"    *im.add({r1}) = f64x2_extract_lane::<1>({outi});")
     emit_stages(forward=False)
-    emit(f"    let two64 = f64x2_splat({fl(2.0**64)});")
-    emit(f"    let inv64 = f64x2_splat({fl(2.0**-64)});")
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
         un = [w.conjugate() / M for w in tw]
         rv, iv = load("re", j), load("im", j)
         cr, ci = cmul_const(rv, iv, un[0], un[1])
-        for val, off in ((cr, 0), (ci, 1)):
-            q = v(); emit(f"    let {q} = f64x2_nearest(f64x2_mul({val}, inv64));")
-            r_ = v(); emit(f"    let {r_} = f64x2_nearest(f64x2_sub({val}, f64x2_mul({q}, two64)));")
-            e0, e1 = v(), v()
-            emit(f"    let {e0} = f64x2_extract_lane::<0>({r_}) as i64 as u64;")
-            emit(f"    let {e1} = f64x2_extract_lane::<1>({r_}) as i64 as u64;")
-            emit(f"    *out.add({2 * j + off}) = (*out.add({2 * j + off})).wrapping_add({e0});")
-            emit(f"    *out.add({2 * j + 2 + off}) = (*out.add({2 * j + 2 + off})).wrapping_add({e1});")
+        # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate
+        lo = v(); emit(f"    let {lo} = i64x2_shuffle::<0, 2>({cr}, {ci});")
+        hi = v(); emit(f"    let {hi} = i64x2_shuffle::<1, 3>({cr}, {ci});")
+        o0 = load("out", 2 * j)
+        store("out", 2 * j, add(o0, lo))
+        o1 = load("out", 2 * j + 2)
+        store("out", 2 * j + 2, add(o1, hi))
     emit("}")
     print("\n".join(lines))
     print()
