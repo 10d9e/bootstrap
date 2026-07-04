@@ -215,7 +215,7 @@ pub fn params() -> Params {
     // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 584,           // LWE floor at σ=2^50.25 (128.2-bit): margin bought by the lean ks gadget
+        n: 576,           // LWE floor at σ=2^50.45 (128.2-bit): margin bought by the lean ks gadget
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
@@ -227,7 +227,7 @@ pub fn params() -> Params {
                            // the 2^57 floor. ℓ=5 would flood (residual σ≈2^57); ℓ=6 is the
                            // noise-minimal corner and 40% less ks gas than ℓ=10.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
-        lwe_sigma: 2.0f64.powf(50.25),
+        lwe_sigma: 2.0f64.powf(50.45),
         glwe_sigma: 2.0f64.powi(26),
     }
 }
@@ -584,14 +584,14 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
         #[cfg(target_arch = "wasm32")]
         {
             // Fused column MAC: all ℓ rows of coordinate j in one accumulator pass.
-            if p.ks_l == 6 && p.n == 584 && a.len() == 584 {
+            if p.ks_l == 6 && p.n == 576 && a.len() == 576 {
                 for lev in 0..6 {
                     b = b.wrapping_sub((digits[lev] as u64).wrapping_mul(ksk_b[j * 6 + lev]));
                 }
                 let d6: &[i64; 6] = digits[..6].try_into().unwrap();
                 // SAFETY: shapes checked; rows for coordinate j are contiguous.
                 unsafe {
-                    fft_gen::ks_mac584_x6(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 6 * 584), d6);
+                    fft_gen::ks_mac576_x6(a.as_mut_ptr(), ksk_a.as_ptr().add(j * 6 * 576), d6);
                 }
                 continue;
             }
@@ -617,9 +617,9 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
 fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
     #[cfg(target_arch = "wasm32")]
     {
-        if a.len() == 584 && r.len() == 584 {
+        if a.len() == 576 && r.len() == 576 {
             // SAFETY: lengths checked; straight-line generated kernel for the shipped n.
-            unsafe { fft_gen::ks_mac584(a.as_mut_ptr(), r.as_ptr(), d) };
+            unsafe { fft_gen::ks_mac576(a.as_mut_ptr(), r.as_ptr(), d) };
             return;
         }
         // SAFETY: the crate is always built with +simd128.
