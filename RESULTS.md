@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 131695476** (@10d9e, entry 0033)
+**Current record: 131651235** (@10d9e, entry 0033)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -59,4 +59,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0030 | 2026-07-04 | @10d9e | 139765254 | -530022 (new record) | `2cbe1f3` | [0030](history/entries/0030--10d9e.md) | Key-switch column tune-up: b folded into rows, branchless digits (−0.4% gas) Two… |
 | 0031 | 2026-07-04 | @10d9e | 139723308 | -41946 (new record) | `aed7f03` | [0031](history/entries/0031--10d9e.md) | First-CMux light path: the mask is still zero (−42k gas) On the first non-trivia… |
 | 0032 | 2026-07-04 | @10d9e | 132727729 | -6995579 (new record) | `3e8969a` | [0032](history/entries/0032--10d9e.md) | Negacyclic-extension accumulator: digit extraction fused into the forward FFT (−… |
-| 0033 | 2026-07-04 | @10d9e | 131695476 | -1032253 (new record) | `b9a48f4` | [0033](history/entries/0033--10d9e.md) | Torus-scale accumulator: the 2^-64 rescale is free and FP-exact (−0.8% gas) Keep… |
+| 0033 | 2026-07-04 | @10d9e | 131651235 | -1076494 (new record) | `f1aec54` | [0033](history/entries/0033--10d9e.md) | Fused test-poly build + bounds-elided rotation loop (−44k gas) Build the rotated… |
