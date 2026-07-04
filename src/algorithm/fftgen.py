@@ -716,6 +716,68 @@ def emit_ksmac_xb_batch(n, levels, coords):
     print("\n".join(lines))
     print()
 
+def emit_inv7(kp1):
+    """All seven standard inverse pipelines in one kernel: one call per CMux instead
+    of seven — call overhead, shadow-stack setup and constant materialization paid
+    once. First/last-CMux variants keep their per-component kernels."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused {kp1}× inverse: omega-manip → split-radix → cross → untwist into the")
+    emit(f"/// [E|O] extension accumulators, one call per CMux.")
+    emit(f"/// SAFETY: accs {kp1}×256 f64; each ext 512 f64; +simd128.")
+    emit(f"pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; {kp1}]) {{")
+    emit("    let half_c = f64x2_splat(0.5f64);")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    emit("    let _ = s2v;")
+    for comp in range(kp1):
+        emit(f"    // ---- component {comp} ----")
+        emit(f"    {{")
+        emit(f"    let spec = accs.add({comp * 256});")
+        emit(f"    let out = exts[{comp}];")
+        emit("    let mut nre_buf = [0.0f64; 128];")
+        emit("    let mut nim_buf = [0.0f64; 128];")
+        emit("    let nre = nre_buf.as_mut_ptr();")
+        emit("    let nim = nim_buf.as_mut_ptr();")
+        xs = [None] * HALF
+        for k in range(0, HALF, 2):
+            kb = M - 2 - k
+            om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+            oip = [complex(0.0, 1.0) / w for w in om]  # i/ω: ½ folded into the untwist
+            skr, ski = load("spec", k), load("spec", M + k)
+            rr, ri = load("spec", kb), load("spec", M + kb)
+            smr = revlanes(rr)
+            smi = revlanes(ri)
+            ur = add(skr, smr)
+            ui = sub(ski, smi)
+            wr = sub(skr, smr)
+            wi = add(ski, smi)
+            pr, pi = cmul_const(wr, wi, oip[0], oip[1])
+            xs[k // 2] = (add(ur, pr), add(ui, pi))
+            br_ = sub(ur, pr)
+            bi_ = sub(ui, pi)
+            obr = revlanes(br_)
+            obi = neg(revlanes(bi_))
+            xs[kb // 2] = (obr, obi)
+        X = sr_fft(xs, forward=False)
+        emit_cross_ssa(X, forward=False)
+        for j in range(0, M, 2):
+            tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
+            un = [w.conjugate() / (4 * M) for w in tw]  # absorbs the 2×·2× pipeline scale
+            rv, iv = load("nre", j), load("nim", j)
+            cr, ci = cmul_const(rv, iv, un[0], un[1])
+            o0 = load("out", 128 + j)
+            store("out", 128 + j, add(o0, cr))
+            o1 = load("out", 256 + 128 + j)
+            store("out", 256 + 128 + j, add(o1, ci))
+            n0 = load("out", j)
+            store("out", j, sub(n0, cr))
+            n1 = load("out", 256 + j)
+            store("out", 256 + j, sub(n1, ci))
+        emit(f"    }}")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac_x(n, levels):
     """All `levels` ks rows of one input coordinate in one pass: the accumulator
     load/store amortizes across the levels; zero digits just multiply by zero."""
@@ -774,5 +836,6 @@ emit_mac_first(7)
 emit_inv()
 emit_inv(upper_only=True)
 emit_inv(overwrite=True)
+emit_inv7(7)
 emit_ksmac(576)
 emit_ksmac_xb_batch(576, 6, 16)
