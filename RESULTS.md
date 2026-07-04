@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 174398412** (@10d9e, entry 0023)
+**Current record: 166736688** (@10d9e, entry 0024)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -50,3 +50,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0021 | 2026-07-03 | @10d9e | 186700429 | -2420736 (new record) | `d42b39a` | [0021](history/entries/0021--10d9e.md) | Key-switch ℓ 6: the noise-minimal gadget corner (−1.3% gas) One level further do… |
 | 0022 | 2026-07-04 | @10d9e | 184223960 | -2476469 (new record) | `a391efa` | [0022](history/entries/0022--10d9e.md) | n 600→592: spend the reclaimed ks noise on a smaller LWE dimension (−1.3% gas) T… |
 | 0023 | 2026-07-04 | @10d9e | 174398412 | -9825548 (new record) | `2a8ee2b` | [0023](history/entries/0023--10d9e.md) | f64-domain accumulator: delete the u64↔f64 boundary from the hot loop (−5.3% gas… |
+| 0024 | 2026-07-04 | @10d9e | 166736688 | -7661724 (new record) | `3b5f897` | [0024](history/entries/0024--10d9e.md) | Vertical two-lane FFT: both half-size FFTs ride the SIMD lanes (−4.4% gas) Lay t… |
