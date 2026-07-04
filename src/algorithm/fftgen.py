@@ -77,83 +77,116 @@ def wexp(num, den, sgn):
     c = complex(math.cos(-2 * math.pi * num / den), math.sin(-2 * math.pi * num / den))
     return c if sgn > 0 else c.conjugate()
 
-def emit_stages(forward):
+HALF = 64  # slots: position t (lane 0) and t+64 (lane 1) share slot t; f64 offset = 2t
+
+S2 = 0.7071067811865476  # 1/sqrt(2)
+
+def rev6(j):
+    return rev(j, 6)
+
+def is1(w):
+    return abs(w - 1) < 1e-12
+
+def cmul_splat(xr, xi, w):
+    """Multiply vector (xr, xi) by the scalar complex w (same twiddle in both lanes),
+    with specialization: w=1 free; w=±i one neg; w=(±1±i)/√2 two addsub + two muls;
+    generic 6-op cmul otherwise. Returns (re, im) SSA names."""
+    re_, im_ = w.real, w.imag
+    def close(a, b):
+        return abs(a - b) < 1e-12
+    if close(re_, 1) and close(im_, 0):
+        return xr, xi
+    if close(re_, -1) and close(im_, 0):
+        return neg(xr), neg(xi)
+    if close(re_, 0) and close(im_, -1):  # (a+bi)(-i) = b - ai
+        return xi, neg(xr)
+    if close(re_, 0) and close(im_, 1):  # (a+bi)(i) = -b + ai
+        return neg(xi), xr
+    if close(abs(re_), S2) and close(abs(im_), S2):
+        sr = 1 if re_ > 0 else -1
+        si = 1 if im_ > 0 else -1
+        # re' = S2·(sr·a − si·b) ; im' = S2·(si·a + sr·b)
+        if (sr, si) == (1, 1):
+            t1, t2 = sub(xr, xi), add(xr, xi)
+        elif (sr, si) == (1, -1):
+            t1, t2 = add(xr, xi), sub(xi, xr)
+        elif (sr, si) == (-1, 1):
+            t1, t2 = neg(add(xr, xi)), sub(xr, xi)
+        else:  # (-1, -1)
+            t1, t2 = sub(xi, xr), neg(add(xr, xi))
+        pr = v(); emit(f"    let {pr} = f64x2_mul({t1}, s2v);")
+        pi = v(); emit(f"    let {pi} = f64x2_mul({t2}, s2v);")
+        return pr, pi
+    wr, wi = v(), v()
+    emit(f"    let {wr} = {vconst(re_, re_)};")
+    emit(f"    let {wi} = {vconst(im_, im_)};")
+    pr, pi = v(), v()
+    emit(f"    let {pr} = f64x2_sub(f64x2_mul({xr}, {wr}), f64x2_mul({xi}, {wi}));")
+    emit(f"    let {pi} = f64x2_add(f64x2_mul({xr}, {wi}), f64x2_mul({xi}, {wr}));")
+    return pr, pi
+
+def needs_s2(sgn):
+    """True if any twiddle in the vertical stages / cross stage hits the (±1±i)/√2 form."""
+    return True  # h=4 j=1.. always includes ω_8 = (1−i)/√2
+
+def emit_vstages(forward):
+    """Three radix-4 stages of the two half-size (M=64) FFTs, lanes = (t, t+64),
+    identical splat twiddles in both lanes: pure vertical SIMD, zero shuffles."""
     sgn = 1.0 if forward else -1.0
-    # h=1: quads at consecutive indices, unit twiddles; two blocks per iteration.
-    for base in range(0, M, 8):
-        names = {}
-        for arr in ("re", "im"):
-            vs = [load(arr, base + off) for off in (0, 2, 4, 6)]
-            a = v(); emit(f"    let {a} = i64x2_shuffle::<0, 2>({vs[0]}, {vs[2]});")
-            b = v(); emit(f"    let {b} = i64x2_shuffle::<1, 3>({vs[0]}, {vs[2]});")
-            c = v(); emit(f"    let {c} = i64x2_shuffle::<0, 2>({vs[1]}, {vs[3]});")
-            d = v(); emit(f"    let {d} = i64x2_shuffle::<1, 3>({vs[1]}, {vs[3]});")
-            names[arr] = (a, b, c, d)
-        (ar, br, cr, dr) = names["re"]
-        (ai, bi, ci, di) = names["im"]
-        apr, api = add(ar, br), add(ai, bi)
-        bpr, bpi = sub(ar, br), sub(ai, bi)
-        cpr, cpi = add(cr, dr), add(ci, di)
-        dpr, dpi = sub(cr, dr), sub(ci, di)
-        if sgn > 0:
-            fr, fi = dpi, neg(dpr)
-        else:
-            fr, fi = neg(dpi), dpr
-        outs = {
-            "re": (add(apr, cpr), add(bpr, fr), sub(apr, cpr), sub(bpr, fr)),
-            "im": (add(api, cpi), add(bpi, fi), sub(api, cpi), sub(bpi, fi)),
-        }
-        for arr, (o0, o1, o2, o3) in outs.items():
-            s0 = v(); emit(f"    let {s0} = i64x2_shuffle::<0, 2>({o0}, {o1});")
-            s1 = v(); emit(f"    let {s1} = i64x2_shuffle::<0, 2>({o2}, {o3});")
-            s2 = v(); emit(f"    let {s2} = i64x2_shuffle::<1, 3>({o0}, {o1});")
-            s3 = v(); emit(f"    let {s3} = i64x2_shuffle::<1, 3>({o2}, {o3});")
-            store(arr, base, s0); store(arr, base + 2, s1)
-            store(arr, base + 4, s2); store(arr, base + 6, s3)
-    # R4 stages h=4 and h=16.
-    for h in (4, 16):
-        for base in range(0, M, 4 * h):
-            for j in range(0, h, 2):
-                wa = [wexp(j + t, 2 * h, sgn) for t in (0, 1)]
-                w0 = [wexp(j + t, 4 * h, sgn) for t in (0, 1)]
+    for h in (1, 4, 16):
+        for base in range(0, HALF, 4 * h):
+            for j in range(h):
+                wa = wexp(j, 2 * h, sgn)
+                w0 = wexp(j, 4 * h, sgn)
                 i0, i1, i2, i3 = base + j, base + j + h, base + j + 2 * h, base + j + 3 * h
-                ar, ai = load("re", i0), load("im", i0)
-                br, bi = load("re", i1), load("im", i1)
-                cr, ci = load("re", i2), load("im", i2)
-                dr, di = load("re", i3), load("im", i3)
-                wbr, wbi = cmul_const(br, bi, wa[0], wa[1])
-                wdr, wdi = cmul_const(dr, di, wa[0], wa[1])
+                ar, ai = load("re", 2 * i0), load("im", 2 * i0)
+                br, bi = load("re", 2 * i1), load("im", 2 * i1)
+                cr, ci = load("re", 2 * i2), load("im", 2 * i2)
+                dr, di = load("re", 2 * i3), load("im", 2 * i3)
+                wbr, wbi = cmul_splat(br, bi, wa)
+                wdr, wdi = cmul_splat(dr, di, wa)
                 apr, api = add(ar, wbr), add(ai, wbi)
                 bpr, bpi = sub(ar, wbr), sub(ai, wbi)
                 cpr, cpi = add(cr, wdr), add(ci, wdi)
                 dpr, dpi = sub(cr, wdr), sub(ci, wdi)
-                er, ei = cmul_const(cpr, cpi, w0[0], w0[1])
-                gr, gi = cmul_const(dpr, dpi, w0[0], w0[1])
+                er, ei = cmul_splat(cpr, cpi, w0)
+                gr, gi = cmul_splat(dpr, dpi, w0)
                 if sgn > 0:
                     fr, fi = gi, neg(gr)
                 else:
                     fr, fi = neg(gi), gr
-                store("re", i0, add(apr, er)); store("im", i0, add(api, ei))
-                store("re", i2, sub(apr, er)); store("im", i2, sub(api, ei))
-                store("re", i1, add(bpr, fr)); store("im", i1, add(bpi, fi))
-                store("re", i3, sub(bpr, fr)); store("im", i3, sub(bpi, fi))
-    # trailing R2, half = 64.
-    half = 64
-    for j in range(0, half, 2):
-        w = [wexp(j + t, 2 * half, sgn) for t in (0, 1)]
-        xr, xi = load("re", j + half), load("im", j + half)
-        br, bi = cmul_const(xr, xi, w[0], w[1])
-        ar, ai = load("re", j), load("im", j)
-        store("re", j, add(ar, br)); store("im", j, add(ai, bi))
-        store("re", j + half, sub(ar, br)); store("im", j + half, sub(ai, bi))
+                store("re", 2 * i0, add(apr, er)); store("im", 2 * i0, add(api, ei))
+                store("re", 2 * i2, sub(apr, er)); store("im", 2 * i2, sub(api, ei))
+                store("re", 2 * i1, add(bpr, fr)); store("im", 2 * i1, add(bpi, fi))
+                store("re", 2 * i3, sub(bpr, fr)); store("im", 2 * i3, sub(bpi, fi))
+
+def emit_cross(forward, dst_re="nre", dst_im="nim"):
+    """Final radix-2 stage across the lanes: bins (t, t+64) from slots t. Two slots per
+    iteration so the lane deinterleave costs 4 shuffles for 4 output bins, and both
+    natural-order output pairs are contiguous v128 stores."""
+    sgn = 1.0 if forward else -1.0
+    for t in range(0, HALF, 2):
+        w = [wexp(t + u, 2 * HALF, sgn) for u in (0, 1)]
+        v0r, v0i = load("re", 2 * t), load("im", 2 * t)
+        v1r, v1i = load("re", 2 * t + 2), load("im", 2 * t + 2)
+        er = v(); emit(f"    let {er} = i64x2_shuffle::<0, 2>({v0r}, {v1r});")
+        orr = v(); emit(f"    let {orr} = i64x2_shuffle::<1, 3>({v0r}, {v1r});")
+        ei = v(); emit(f"    let {ei} = i64x2_shuffle::<0, 2>({v0i}, {v1i});")
+        oi = v(); emit(f"    let {oi} = i64x2_shuffle::<1, 3>({v0i}, {v1i});")
+        br, bi = cmul_const(orr, oi, w[0], w[1])
+        store(dst_re, t, add(er, br)); store(dst_im, t, add(ei, bi))
+        store(dst_re, t + HALF, sub(er, br)); store(dst_im, t + HALF, sub(ei, bi))
 
 def emit_fwd(mac_rows=None, first=False):
-    """Forward pipeline; mac_rows=None stores the spectrum, else fuses the row MAC."""
+    """Forward pipeline in the vertical layout: pack (natural digits → slots), three
+    vertical radix-4 stages, cross radix-2 into natural bins, untangle (+ optional fused
+    row MAC)."""
     _ctr[0] = 0
     lines.clear()
     if mac_rows is None:
         emit("/// Forward transform of gadget digits (integral values carried as f64):")
-        emit("/// twist-pack, DIT stages, negacyclic untangle into split-format `spec` (length 2M).")
+        emit("/// vertical-lane pack, two half-size FFTs in the SIMD lanes, cross stage,")
+        emit("/// negacyclic untangle into split-format `spec` (length 2M).")
         emit("pub unsafe fn fwd128(coeffs: &[f64; 256], spec: &mut [f64; 256]) {")
         emit("    let spec = spec.as_mut_ptr();")
     else:
@@ -165,28 +198,35 @@ def emit_fwd(mac_rows=None, first=False):
         emit(f"pub unsafe fn fwd_mac{mac_rows}_{variant}128(coeffs: &[f64; 256], rows: *const f64, accs: *mut f64) {{")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
+    emit("    let mut nre_buf = [0.0f64; 128];")
+    emit("    let mut nim_buf = [0.0f64; 128];")
     emit("    let re = re_buf.as_mut_ptr();")
     emit("    let im = im_buf.as_mut_ptr();")
+    emit("    let nre = nre_buf.as_mut_ptr();")
+    emit("    let nim = nim_buf.as_mut_ptr();")
     emit("    let coeffs = coeffs.as_ptr();")
-    for j in range(0, M, 2):
-        tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
-        v0 = load("coeffs", 2 * j)
-        v1 = load("coeffs", 2 * j + 2)
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    # Pack: slot t = (z[2·rev6(t)], z[2·rev6(t)+1]) — two adjacent complex inputs per slot,
+    # twisted; straight v128 stores, no lane-extract scatter.
+    for t in range(HALF):
+        r = rev6(t)
+        tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
+        v0 = load("coeffs", 4 * r)
+        v1 = load("coeffs", 4 * r + 2)
         cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
         ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
         pr, pi = cmul_const(cr, ci, tw[0], tw[1])
-        r0, r1 = rev(j), rev(j + 1)
-        emit(f"    *re.add({r0}) = f64x2_extract_lane::<0>({pr});")
-        emit(f"    *re.add({r1}) = f64x2_extract_lane::<1>({pr});")
-        emit(f"    *im.add({r0}) = f64x2_extract_lane::<0>({pi});")
-        emit(f"    *im.add({r1}) = f64x2_extract_lane::<1>({pi});")
-    emit_stages(forward=True)
+        store("re", 2 * t, pr)
+        store("im", 2 * t, pi)
+    emit_vstages(forward=True)
+    emit_cross(forward=True)
+    # Untangle from natural-order bins (+ MAC), unchanged pairing (k, M−1−k).
     emit("    let half_c = f64x2_splat(0.5f64);")
     emit("    let nhalf_c = f64x2_splat(-0.5f64);")
     for k in range(0, M, 2):
         om = [complex(math.cos(-math.pi * (2 * (k + t) + 1) / N), math.sin(-math.pi * (2 * (k + t) + 1) / N)) for t in (0, 1)]
-        ckr, cki = load("re", k), load("im", k)
-        rr, ri = load("re", M - 2 - k), load("im", M - 2 - k)
+        ckr, cki = load("nre", k), load("nim", k)
+        rr, ri = load("nre", M - 2 - k), load("nim", M - 2 - k)
         ccr = revlanes(rr)
         cci = neg(revlanes(ri))
         er = v(); emit(f"    let {er} = f64x2_mul(f64x2_add({ckr}, {ccr}), half_c);")
@@ -218,18 +258,27 @@ def emit_fwd(mac_rows=None, first=False):
     print()
 
 def emit_inv():
+    """Inverse pipeline in the vertical layout: omega-manip writes straight to slots
+    (rev7(k+1) = rev7(k)+64 — the output pair IS one slot, plain v128 stores, no
+    lane-extract scatter), vertical stages, cross stage to natural order, untwist +
+    f64 accumulate."""
     _ctr[0] = 0
     lines.clear()
     emit("/// Inverse of split-format `spec` accumulated into the f64-domain accumulator:")
-    emit("/// `out[j] += coeff_j` — no mod-q reduce, no f64→int convert. The accumulator's")
-    emit("/// f64 quantization error stays ≥17 bits below the output-noise floor.")
+    emit("/// `out[j] += coeff_j` — no mod-q reduce, no f64→int convert. omega-manip lands")
+    emit("/// each output pair in one vertical slot (single v128 store).")
     emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 256]) {")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
+    emit("    let mut nre_buf = [0.0f64; 128];")
+    emit("    let mut nim_buf = [0.0f64; 128];")
     emit("    let re = re_buf.as_mut_ptr();")
     emit("    let im = im_buf.as_mut_ptr();")
+    emit("    let nre = nre_buf.as_mut_ptr();")
+    emit("    let nim = nim_buf.as_mut_ptr();")
     emit("    let spec = spec.as_ptr();")
     emit("    let out = out.as_mut_ptr();")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let half_c = f64x2_splat(0.5f64);")
     for k in range(0, M, 2):
         om = [complex(math.cos(-math.pi * (2 * (k + t) + 1) / N), math.sin(-math.pi * (2 * (k + t) + 1) / N)) for t in (0, 1)]
@@ -244,16 +293,16 @@ def emit_inv():
         orr, oii = cmul_const(dr, di, oih[0], oih[1])
         outr = sub(er, oii)
         outi = add(ei, orr)
-        r0, r1 = rev(k), rev(k + 1)
-        emit(f"    *re.add({r0}) = f64x2_extract_lane::<0>({outr});")
-        emit(f"    *re.add({r1}) = f64x2_extract_lane::<1>({outr});")
-        emit(f"    *im.add({r0}) = f64x2_extract_lane::<0>({outi});")
-        emit(f"    *im.add({r1}) = f64x2_extract_lane::<1>({outi});")
-    emit_stages(forward=False)
+        # rev7(k) and rev7(k+1) = rev7(k)+64 (k even): both land in slot rev6(k/2).
+        t = rev6(k // 2)
+        store("re", 2 * t, outr)
+        store("im", 2 * t, outi)
+    emit_vstages(forward=False)
+    emit_cross(forward=False)
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
         un = [w.conjugate() / M for w in tw]
-        rv, iv = load("re", j), load("im", j)
+        rv, iv = load("nre", j), load("nim", j)
         cr, ci = cmul_const(rv, iv, un[0], un[1])
         # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate
         lo = v(); emit(f"    let {lo} = i64x2_shuffle::<0, 2>({cr}, {ci});")
