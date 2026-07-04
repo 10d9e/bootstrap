@@ -129,11 +129,31 @@ def needs_s2(sgn):
     """True if any twiddle in the vertical stages / cross stage hits the (±1±i)/√2 form."""
     return True  # h=4 j=1.. always includes ω_8 = (1−i)/√2
 
-def emit_vstages(forward):
-    """Three radix-4 stages of the two half-size (M=64) FFTs, lanes = (t, t+64),
-    identical splat twiddles in both lanes: pure vertical SIMD, zero shuffles."""
+def h1_butterfly(vals, forward):
+    """Twiddle-free h=1 radix-4 butterfly on 4 in-register slot values
+    [(ar,ai),(br,bi),(cr,ci),(dr,di)]; returns 4 output (re,im) pairs."""
+    (ar, ai), (br, bi), (cr, ci), (dr, di) = vals
+    apr, api = add(ar, br), add(ai, bi)
+    bpr, bpi = sub(ar, br), sub(ai, bi)
+    cpr, cpi = add(cr, dr), add(ci, di)
+    dpr, dpi = sub(cr, dr), sub(ci, di)
+    if forward:
+        fr, fi = dpi, neg(dpr)
+    else:
+        fr, fi = neg(dpi), dpr
+    return [
+        (add(apr, cpr), add(api, cpi)),
+        (add(bpr, fr), add(bpi, fi)),
+        (sub(apr, cpr), sub(api, cpi)),
+        (sub(bpr, fr), sub(bpi, fi)),
+    ]
+
+def emit_vstages(forward, skip_h1=False):
+    """Radix-4 stages of the two half-size (M=64) FFTs, lanes = (t, t+64),
+    identical splat twiddles in both lanes: pure vertical SIMD, zero shuffles.
+    With skip_h1, the h=1 stage is assumed fused into the producer."""
     sgn = 1.0 if forward else -1.0
-    for h in (1, 4, 16):
+    for h in ((4, 16) if skip_h1 else (1, 4, 16)):
         for base in range(0, HALF, 4 * h):
             for j in range(h):
                 wa = wexp(j, 2 * h, sgn)
@@ -206,19 +226,23 @@ def emit_fwd(mac_rows=None, first=False):
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit("    let coeffs = coeffs.as_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
-    # Pack: slot t = (z[2·rev6(t)], z[2·rev6(t)+1]) — two adjacent complex inputs per slot,
-    # twisted; straight v128 stores, no lane-extract scatter.
-    for t in range(HALF):
-        r = rev6(t)
-        tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
-        v0 = load("coeffs", 4 * r)
-        v1 = load("coeffs", 4 * r + 2)
-        cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
-        ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
-        pr, pi = cmul_const(cr, ci, tw[0], tw[1])
-        store("re", 2 * t, pr)
-        store("im", 2 * t, pi)
-    emit_vstages(forward=True)
+    # Pack fused with the h=1 stage: each stage-1 butterfly consumes the 4 packed slot
+    # values in registers — the packed slots are never stored.
+    for q in range(HALF // 4):
+        vals = []
+        for t in range(4 * q, 4 * q + 4):
+            r = rev6(t)
+            tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
+            v0 = load("coeffs", 4 * r)
+            v1 = load("coeffs", 4 * r + 2)
+            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({v0}, {v1});")
+            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({v0}, {v1});")
+            vals.append(cmul_const(cr, ci, tw[0], tw[1]))
+        outs = h1_butterfly(vals, forward=True)
+        for idx, out_pair in enumerate(outs):
+            store("re", 2 * (4 * q + idx), out_pair[0])
+            store("im", 2 * (4 * q + idx), out_pair[1])
+    emit_vstages(forward=True, skip_h1=True)
     emit_cross(forward=True)
     # Conjugate-pair untangle: spec[k] = e + p, spec[M−1−k] = conj(e − p) with
     # e = ½(c_k + conj c_{M−1−k}), p = ω'_k·(c_k − conj c_{M−1−k}), ω' = −i·ω/2 folded
@@ -292,36 +316,42 @@ def emit_inv():
     emit("    let out = out.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let half_c = f64x2_splat(0.5f64);")
-    # Conjugate-pair omega-manip: buf[rev k] = ½u + p, buf[rev(M−1−k)] = conj(½u − p)
-    # with u = s_k + conj s_{M−1−k}, p = (i/(2ω_k))·(s_k − conj s_{M−1−k}) — each pair
-    # computed once; both outputs are single v128 slot stores.
-    for k in range(0, HALF, 2):
-        kb = M - 2 - k
-        om = [complex(math.cos(-math.pi * (2 * (k + t) + 1) / N), math.sin(-math.pi * (2 * (k + t) + 1) / N)) for t in (0, 1)]
-        oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
-        skr, ski = load("spec", k), load("spec", M + k)
-        rr, ri = load("spec", kb), load("spec", M + kb)
-        smr = revlanes(rr)
-        smi = revlanes(ri)
-        ur = add(skr, smr)
-        ui = sub(ski, smi)
-        wr = sub(skr, smr)
-        wi = add(ski, smi)
-        pr, pi = cmul_const(wr, wi, oip[0], oip[1])
-        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
-        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
-        outr, outi = add(hur, pr), add(hui, pi)      # bins (k, k+1)
-        t = rev6(k // 2)
-        store("re", 2 * t, outr)
-        store("im", 2 * t, outi)
-        br_ = sub(hur, pr)                            # lanes (bin M−1−k, bin M−2−k)
-        bi_ = sub(hui, pi)
-        obr = revlanes(br_)                           # natural (bin kb, bin kb+1)
-        obi = neg(revlanes(bi_))
-        tb = rev6(kb // 2)
-        store("re", 2 * tb, obr)
-        store("im", 2 * tb, obi)
-    emit_vstages(forward=False)
+    # Conjugate-pair omega-manip fused with the h=1 stage. Pair k produces the slot
+    # values for t = rev6(k/2) and 63−t; slot partners of butterfly q live exactly in
+    # butterfly 15−q, so processing butterfly pairs (q, 15−q) keeps every omega output
+    # in registers until it is consumed — nothing is stored before stage 2.
+    for q in range(8):
+        vals_a = {}
+        vals_b = {}
+        for t in range(4 * q, 4 * q + 4):
+            k = 2 * rev6(t)
+            kb = M - 2 - k
+            om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+            oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
+            skr, ski = load("spec", k), load("spec", M + k)
+            rr, ri = load("spec", kb), load("spec", M + kb)
+            smr = revlanes(rr)
+            smi = revlanes(ri)
+            ur = add(skr, smr)
+            ui = sub(ski, smi)
+            wr = sub(skr, smr)
+            wi = add(ski, smi)
+            pr, pi = cmul_const(wr, wi, oip[0], oip[1])
+            hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+            hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+            vals_a[t] = (add(hur, pr), add(hui, pi))           # slot t
+            br_ = sub(hur, pr)
+            bi_ = sub(hui, pi)
+            obr = revlanes(br_)
+            obi = neg(revlanes(bi_))
+            vals_b[63 - t] = (obr, obi)                        # slot 63−t
+        for base, vals in ((4 * q, vals_a), (4 * (15 - q), vals_b)):
+            quad = [vals[base + i] for i in range(4)]
+            outs = h1_butterfly(quad, forward=False)
+            for idx, out_pair in enumerate(outs):
+                store("re", 2 * (base + idx), out_pair[0])
+                store("im", 2 * (base + idx), out_pair[1])
+    emit_vstages(forward=False, skip_h1=True)
     emit_cross(forward=False)
     for j in range(0, M, 2):
         tw = [complex(math.cos(-math.pi * (j + t) / M), math.sin(-math.pi * (j + t) / M)) for t in (0, 1)]
