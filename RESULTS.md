@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 118661084** (@10d9e, entry 0045)
+**Current record: 111993427** (@10d9e, entry 0046)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -72,3 +72,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0043 | 2026-07-04 | @10d9e | 119145067 | -3147 (new record) | `a5da4df` | [0043](history/entries/0043--10d9e.md) | Fused first/last-CMux inverse variants (−3.1k gas) The boundary CMuxes get the s… |
 | 0044 | 2026-07-04 | @10d9e | 119116628 | -28439 (new record) | `0598339` | [0044](history/entries/0044--10d9e.md) | inline(always) on the per-CMux kernels (−28k gas) The two hot generated kernels … |
 | 0045 | 2026-07-04 | @10d9e | 118661084 | -455544 (new record) | `51bd7a2` | [0045](history/entries/0045--10d9e.md) | Mixed-radix ks gadget (5×base-4 + base-2 tail) buys n=574 (−0.35% gas) Row noise… |
+| 0046 | 2026-07-04 | @10d9e | 111993427 | -6667657 (new record) | `a37d7c6` | [0046](history/entries/0046--10d9e.md) | The key-switch was 13.4M of the 118.7M gas (11.3%): 96 blocks × 96 u64 rows × 28… |
