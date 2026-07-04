@@ -220,39 +220,51 @@ def emit_fwd(mac_rows=None, first=False):
         store("im", 2 * t, pi)
     emit_vstages(forward=True)
     emit_cross(forward=True)
-    # Untangle from natural-order bins (+ MAC), unchanged pairing (k, M−1−k).
+    # Conjugate-pair untangle: spec[k] = e + p, spec[M−1−k] = conj(e − p) with
+    # e = ½(c_k + conj c_{M−1−k}), p = ω'_k·(c_k − conj c_{M−1−k}), ω' = −i·ω/2 folded
+    # into the constant — each pair computed once, both outputs stored.
     emit("    let half_c = f64x2_splat(0.5f64);")
-    emit("    let nhalf_c = f64x2_splat(-0.5f64);")
-    for k in range(0, M, 2):
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k  # partner group (natural order)
         om = [complex(math.cos(-math.pi * (2 * (k + t) + 1) / N), math.sin(-math.pi * (2 * (k + t) + 1) / N)) for t in (0, 1)]
+        omp = [w * complex(0.0, -0.5) for w in om]  # −i·ω/2
         ckr, cki = load("nre", k), load("nim", k)
-        rr, ri = load("nre", M - 2 - k), load("nim", M - 2 - k)
-        ccr = revlanes(rr)
-        cci = neg(revlanes(ri))
-        er = v(); emit(f"    let {er} = f64x2_mul(f64x2_add({ckr}, {ccr}), half_c);")
-        ei = v(); emit(f"    let {ei} = f64x2_mul(f64x2_add({cki}, {cci}), half_c);")
-        dr, di = sub(ckr, ccr), sub(cki, cci)
-        tr = v(); emit(f"    let {tr} = f64x2_mul({di}, half_c);")
-        ti = v(); emit(f"    let {ti} = f64x2_mul({dr}, nhalf_c);")
-        pr, pi = cmul_const(tr, ti, om[0], om[1])
-        xr, xi = add(er, pr), add(ei, pi)
+        rr, ri = load("nre", kb), load("nim", kb)
+        cmr = revlanes(rr)
+        cmi = revlanes(ri)
+        # u = c_k + conj(c_m); w = c_k − conj(c_m)  (conj folded into the ± of the im part)
+        ur = add(ckr, cmr)
+        ui = sub(cki, cmi)
+        wr = sub(ckr, cmr)
+        wi = add(cki, cmi)
+        pr, pi = cmul_const(wr, wi, omp[0], omp[1])
+        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+        xr, xi = add(hur, pr), add(hui, pi)          # bins (k, k+1)
+        sbr_ = sub(hur, pr)
+        sbi_ = sub(hui, pi)
+        ybr = revlanes(sbr_)                          # bins (kb, kb+1) natural
+        ybi = neg(revlanes(sbi_))
         if mac_rows is None:
             store("spec", k, xr)
             store("spec", M + k, xi)
+            store("spec", kb, ybr)
+            store("spec", M + kb, ybi)
         else:
-            for r_ in range(mac_rows):
-                ro = r_ * 2 * M + k
-                yr, yi = load("rows", ro), load("rows", M + ro)
-                prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
-                pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
-                if first:
-                    store("accs", ro, prr)
-                    store("accs", M + ro, pii)
-                else:
-                    ar_ = load("accs", ro)
-                    ai_ = load("accs", M + ro)
-                    store("accs", ro, add(ar_, prr))
-                    store("accs", M + ro, add(ai_, pii))
+            for grp, gr_, gi_ in ((k, xr, xi), (kb, ybr, ybi)):
+                for r_ in range(mac_rows):
+                    ro = r_ * 2 * M + grp
+                    yr, yi = load("rows", ro), load("rows", M + ro)
+                    prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({gr_}, {yr}), f64x2_mul({gi_}, {yi}));")
+                    pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({gr_}, {yi}), f64x2_mul({gi_}, {yr}));")
+                    if first:
+                        store("accs", ro, prr)
+                        store("accs", M + ro, pii)
+                    else:
+                        ar_ = load("accs", ro)
+                        ai_ = load("accs", M + ro)
+                        store("accs", ro, add(ar_, prr))
+                        store("accs", M + ro, add(ai_, pii))
     emit("}")
     print("\n".join(lines))
     print()
@@ -280,23 +292,35 @@ def emit_inv():
     emit("    let out = out.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
     emit("    let half_c = f64x2_splat(0.5f64);")
-    for k in range(0, M, 2):
+    # Conjugate-pair omega-manip: buf[rev k] = ½u + p, buf[rev(M−1−k)] = conj(½u − p)
+    # with u = s_k + conj s_{M−1−k}, p = (i/(2ω_k))·(s_k − conj s_{M−1−k}) — each pair
+    # computed once; both outputs are single v128 slot stores.
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k
         om = [complex(math.cos(-math.pi * (2 * (k + t) + 1) / N), math.sin(-math.pi * (2 * (k + t) + 1) / N)) for t in (0, 1)]
-        oih = [0.5 / w for w in om]
+        oip = [complex(0.0, 0.5) / w for w in om]  # i/(2ω)
         skr, ski = load("spec", k), load("spec", M + k)
-        rr, ri = load("spec", M - 2 - k), load("spec", 2 * M - 2 - k)
+        rr, ri = load("spec", kb), load("spec", M + kb)
         smr = revlanes(rr)
-        smi = neg(revlanes(ri))
-        er = v(); emit(f"    let {er} = f64x2_mul(f64x2_add({skr}, {smr}), half_c);")
-        ei = v(); emit(f"    let {ei} = f64x2_mul(f64x2_add({ski}, {smi}), half_c);")
-        dr, di = sub(skr, smr), sub(ski, smi)
-        orr, oii = cmul_const(dr, di, oih[0], oih[1])
-        outr = sub(er, oii)
-        outi = add(ei, orr)
-        # rev7(k) and rev7(k+1) = rev7(k)+64 (k even): both land in slot rev6(k/2).
+        smi = revlanes(ri)
+        ur = add(skr, smr)
+        ui = sub(ski, smi)
+        wr = sub(skr, smr)
+        wi = add(ski, smi)
+        pr, pi = cmul_const(wr, wi, oip[0], oip[1])
+        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+        outr, outi = add(hur, pr), add(hui, pi)      # bins (k, k+1)
         t = rev6(k // 2)
         store("re", 2 * t, outr)
         store("im", 2 * t, outi)
+        br_ = sub(hur, pr)                            # lanes (bin M−1−k, bin M−2−k)
+        bi_ = sub(hui, pi)
+        obr = revlanes(br_)                           # natural (bin kb, bin kb+1)
+        obi = neg(revlanes(bi_))
+        tb = rev6(kb // 2)
+        store("re", 2 * tb, obr)
+        store("im", 2 * tb, obi)
     emit_vstages(forward=False)
     emit_cross(forward=False)
     for j in range(0, M, 2):
