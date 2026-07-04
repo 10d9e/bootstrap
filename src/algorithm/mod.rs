@@ -365,7 +365,10 @@ fn ggsw_encrypt_scalar(
             let weight = 1u64 << (64 - (j as u32 + 1) * p.pbs_baselog);
             g.comp_mut(i)[0] = g.comp_mut(i)[0].wrapping_add(mu.wrapping_mul(weight));
             for c in 0..kp1 {
-                rows.extend_from_slice(&fft.forward_torus(g.comp(c)));
+                // Torus-scale (×2^-64) row spectra: the accumulator lives at torus scale,
+                // so digit extraction needs no ·2^-64 — a power-of-two rescale is
+                // FP-exact, every downstream rounding is bit-identical.
+                rows.extend(fft.forward_torus(g.comp(c)).iter().map(|&x| x * 5.421010862427522e-20));
             }
         }
     }
@@ -492,13 +495,12 @@ fn cmux_assign(
     }
 }
 
-/// Mod-q read-out of one f64 accumulator coefficient: `x mod 2^64`, centered, as `u64`.
+/// Mod-1 read-out of one torus-scale f64 accumulator coefficient, as `u64` (q-scale).
 #[inline]
 fn torus_u64(x: f64) -> u64 {
     const TWO64: f64 = 18446744073709551616.0; // 2^64
-    const INV64: f64 = 5.421010862427522e-20; // 2^-64
-    let q = (x * INV64).round_ties_even();
-    (x - q * TWO64).round_ties_even() as i64 as u64
+    let q = x.round_ties_even();
+    ((x - q) * TWO64).round_ties_even() as i64 as u64
 }
 
 /// Generic-path helper: `dst[j] = (X^r·src − src)[j] mod q` in u64, from the f64 accumulator.
@@ -541,7 +543,6 @@ fn decompose_rot_diff(src: &[f64], r: usize, base: f64, dst: &mut [f64]) {
 /// scalar elsewhere.
 #[inline]
 fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base: f64) {
-    const INV64: f64 = 5.421010862427522e-20; // 2^-64
     let len = dst.len();
     #[cfg(target_arch = "wasm32")]
     {
@@ -551,7 +552,6 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
             let rp = rot.as_ptr();
             let cp = c.as_ptr();
             let dp = dst.as_mut_ptr();
-            let invv = f64x2_splat(INV64);
             let basev = f64x2_splat(base);
             let chunks = len / 2;
             for k in 0..chunks {
@@ -561,13 +561,13 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
                     rv = f64x2_neg(rv);
                 }
                 let cv = v128_load(cp.add(o) as *const v128);
-                let t = f64x2_mul(f64x2_sub(rv, cv), invv);
+                let t = f64x2_sub(rv, cv);
                 let y = f64x2_sub(t, f64x2_nearest(t));
                 v128_store(dp.add(o) as *mut v128, f64x2_nearest(f64x2_mul(y, basev)));
             }
             for i in chunks * 2..len {
                 let rv = if NEG { -rot[i] } else { rot[i] };
-                let t = (rv - c[i]) * INV64;
+                let t = rv - c[i];
                 let y = t - t.round_ties_even();
                 dst[i] = (y * base).round_ties_even();
             }
@@ -582,7 +582,6 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
             let rp = rot.as_ptr();
             let cp = c.as_ptr();
             let dp = dst.as_mut_ptr();
-            let invv = vdupq_n_f64(INV64);
             let basev = vdupq_n_f64(base);
             let chunks = len / 2;
             for k in 0..chunks {
@@ -592,13 +591,13 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
                     rv = vnegq_f64(rv);
                 }
                 let cv = vld1q_f64(cp.add(o));
-                let t = vmulq_f64(vsubq_f64(rv, cv), invv);
+                let t = vsubq_f64(rv, cv);
                 let y = vsubq_f64(t, vrndnq_f64(t));
                 vst1q_f64(dp.add(o), vrndnq_f64(vmulq_f64(y, basev)));
             }
             for i in chunks * 2..len {
                 let rv = if NEG { -rot[i] } else { rot[i] };
-                let t = (rv - c[i]) * INV64;
+                let t = rv - c[i];
                 let y = t - t.round_ties_even();
                 dst[i] = (y * base).round_ties_even();
             }
@@ -608,7 +607,7 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
     #[allow(unreachable_code)]
     for i in 0..len {
         let rv = if NEG { -rot[i] } else { rot[i] };
-        let t = (rv - c[i]) * INV64;
+        let t = rv - c[i];
         let y = t - t.round_ties_even();
         dst[i] = (y * base).round_ties_even();
     }
@@ -759,7 +758,7 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     let b_tilde = mod_switch(ct.b, log2_2n);
     let body: Vec<f64> = mul_monomial(&test, 2 * n - b_tilde)
         .iter()
-        .map(|&x| (x as i64) as f64)
+        .map(|&x| ((x as i64) as f64) * 5.421010862427522e-20) // torus scale (×2^-64, exact)
         .collect();
     let mut acc = GlweAcc::trivial(p.k, body);
 

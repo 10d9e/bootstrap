@@ -316,9 +316,10 @@ def emit_fwd_ext(negated):
     emit("    let nre = nre_buf.as_mut_ptr();")
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
-    inv64 = -5.421010862427522e-20 if negated else 5.421010862427522e-20
-    emit(f"    let invv = f64x2_splat({fl(inv64)});")
-    emit("    let basev = f64x2_splat(base);")
+    if negated:
+        emit("    let basev = f64x2_splat(-base); // digit sign flip folded into the scale")
+    else:
+        emit("    let basev = f64x2_splat(base);")
     for q in range(HALF // 4):
         vals = []
         for t in range(4 * q, 4 * q + 4):
@@ -328,8 +329,11 @@ def emit_fwd_ext(negated):
             for half_ in (0, 2):
                 rv = load("rot", 4 * r + half_)
                 cv = load("ext", 256 + 4 * r + half_)
+                # Torus-scale accumulator: (rot − c) IS the mod-1-able value, no ·2^-64.
+                # r ≥ N variant: digit input is −(w+c); d(−x) = −d(x), and the negation
+                # is folded into the (−base) scale constant — zero extra ops.
                 op = "f64x2_add" if negated else "f64x2_sub"
-                t0 = v(); emit(f"    let {t0} = f64x2_mul({op}({rv}, {cv}), invv);")
+                t0 = v(); emit(f"    let {t0} = {op}({rv}, {cv});")
                 y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
                 d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
                 digs.append(d)
