@@ -65,6 +65,12 @@ impl Glwe {
 /// f64→i64 converts, no scalar lane extracts) and the forward twist-pack consumes digits
 /// that are already f64.
 struct GlweAcc {
+    /// Per component, the negacyclic **extension buffer**: `[−acc(N) | acc(N)]`, 2N f64.
+    /// Any rotation `X^r·acc − acc` then reads a *contiguous* window `ext[N−r' .. 2N−r']`
+    /// for the rotated part (sign of the r ≥ N half folded into the kernel constant),
+    /// so digit extraction fuses into the forward FFT with literal offsets. The scored
+    /// inverse kernel maintains both copies; the native/generic paths only touch the
+    /// upper (true) copy and never read the lower one.
     mask: Vec<Vec<f64>>,
     body: Vec<f64>,
 }
@@ -72,19 +78,39 @@ struct GlweAcc {
 impl GlweAcc {
     fn trivial(k: usize, body: Vec<f64>) -> Self {
         let n = body.len();
+        let mut b = vec![0.0f64; 2 * n];
+        for (j, &x) in body.iter().enumerate() {
+            b[j] = -x;
+            b[n + j] = x;
+        }
         GlweAcc {
-            mask: vec![vec![0.0f64; n]; k],
-            body,
+            mask: vec![vec![0.0f64; 2 * n]; k],
+            body: b,
         }
     }
+    /// The true accumulator polynomial (upper copy).
     fn comp(&self, i: usize) -> &[f64] {
+        let e = self.ext(i);
+        &e[e.len() / 2..]
+    }
+    fn comp_mut(&mut self, i: usize) -> &mut [f64] {
+        let e = if i < self.mask.len() {
+            &mut self.mask[i]
+        } else {
+            &mut self.body
+        };
+        let n = e.len() / 2;
+        &mut e[n..]
+    }
+    /// The full `[−acc | acc]` extension buffer.
+    fn ext(&self, i: usize) -> &[f64] {
         if i < self.mask.len() {
             &self.mask[i]
         } else {
             &self.body
         }
     }
-    fn comp_mut(&mut self, i: usize) -> &mut [f64] {
+    fn ext_mut(&mut self, i: usize) -> &mut [f64] {
         if i < self.mask.len() {
             &mut self.mask[i]
         } else {
@@ -378,45 +404,48 @@ fn cmux_assign(
         // Generated straight-line MAC for the shipped shape (k+1=7, ℓ=1, M=128); the
         // i=0 variant overwrites, so the accumulator zeroing pass never runs.
         if kp1 == 7 && l == 1 && m2 == 256 {
-            if first {
-                // The accumulator mask is still all-zero: only the body component has
-                // nonzero digits — 1 forward FFT and a 1×7 MAC instead of 7 + 49.
-                decompose_rot_diff(acc.comp(6), r, base_f, &mut ws.digits[0]);
-                // SAFETY: shapes checked above (7×256 layouts).
+            // Rotation window into [−acc | acc]: r < N reads (rot − acc) via fwd_ext_a;
+            // r ≥ N folds the X^N = −1 sign into fwd_ext_b's negated scale constant.
+            let (rot_off, negated) = if r < 256 { (256 - r, false) } else { (512 - r, true) };
+            let run = |i: usize, acc: &GlweAcc, ws: &mut FftWs| {
+                let e = acc.ext(i);
+                // SAFETY: e is 512 f64; rot window [rot_off, rot_off+256) ⊆ [0,512);
+                // spec slot i is 256 f64.
                 unsafe {
-                    let digits: &[f64; 256] = &*(ws.digits[0].as_ptr() as *const [f64; 256]);
                     let sp: &mut [f64; 256] =
-                        &mut *(ws.specs.as_mut_ptr().add(6 * 256) as *mut [f64; 256]);
-                    fft_gen::fwd128(digits, sp);
+                        &mut *(ws.specs.as_mut_ptr().add(i * 256) as *mut [f64; 256]);
+                    let rot = e.as_ptr().add(rot_off);
+                    if negated {
+                        fft_gen::fwd_ext_b128(e.as_ptr(), rot, base_f, sp);
+                    } else {
+                        fft_gen::fwd_ext_a128(e.as_ptr(), rot, base_f, sp);
+                    }
+                }
+            };
+            if first {
+                // Mask still all-zero: body-only — 1 forward FFT and a 1×7 MAC.
+                run(6, acc, ws);
+                // SAFETY: shapes fixed above.
+                unsafe {
                     fft_gen::mac_body7_128(
                         ws.specs.as_ptr().add(6 * 256),
                         ggsw.rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
                     );
                 }
-                for oc in 0..7 {
-                    fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.comp_mut(oc));
+            } else {
+                for i in 0..7 {
+                    run(i, acc, ws);
                 }
-                return;
-            }
-            for i in 0..7 {
-                decompose_rot_diff(acc.comp(i), r, base_f, &mut ws.digits[0]);
-                // SAFETY: buffer shapes checked above; kernels assume 7×256 layouts.
+                // One MAC pass over all 49 (spectrum, row) pairs per bin: the 7 output
+                // accumulators live in registers, so acc memory round-trips vanish.
+                // SAFETY: specs/acc are 7×256; rows are 49×256 (shapes fixed above).
                 unsafe {
-                    let digits: &[f64; 256] = &*(ws.digits[0].as_ptr() as *const [f64; 256]);
-                    let sp: &mut [f64; 256] =
-                        &mut *(ws.specs.as_mut_ptr().add(i * 256) as *mut [f64; 256]);
-                    fft_gen::fwd128(digits, sp);
+                    fft_gen::mac7x7_128(ws.specs.as_ptr(), ggsw.rows.as_ptr(), ws.acc.as_mut_ptr());
                 }
-            }
-            // One MAC pass over all 49 (spectrum, row) pairs per bin: the 7 output
-            // accumulators live in registers, so acc memory round-trips vanish.
-            // SAFETY: specs/acc are 7×256; rows are 49×256 (shapes fixed above).
-            unsafe {
-                fft_gen::mac7x7_128(ws.specs.as_ptr(), ggsw.rows.as_ptr(), ws.acc.as_mut_ptr());
             }
             for oc in 0..7 {
-                fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.comp_mut(oc));
+                fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.ext_mut(oc));
             }
             return;
         }
@@ -591,7 +620,7 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     let n = p.poly;
     let mut a = vec![0u64; p.k * n];
     for i in 0..p.k {
-        let m = &glwe.mask[i];
+        let m = glwe.comp(i);
         a[i * n] = torus_u64(m[0]);
         for j in 1..n {
             a[i * n + j] = torus_u64(-m[n - j]);
@@ -599,7 +628,7 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
     }
     Lwe {
         a,
-        b: torus_u64(glwe.body[0]),
+        b: torus_u64(glwe.comp(p.k)[0]),
     }
 }
 
