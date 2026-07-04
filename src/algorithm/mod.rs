@@ -379,6 +379,7 @@ fn cmux_assign(
     r: usize,
     ws: &mut FftWs,
     first: bool,
+    last: bool,
 ) {
     let kp1 = p.k + 1;
     let l = p.pbs_l;
@@ -410,7 +411,9 @@ fn cmux_assign(
                 }
             };
             if first {
-                // Mask still all-zero: body-only — 1 forward FFT and a 1×7 MAC.
+                // Mask conceptually all-zero: body-only — 1 forward FFT and a 1×7 MAC.
+                // The mask components are then OVERWRITTEN (inv_set128), so stale
+                // scratch never needs a zeroing pass.
                 run(6, acc, ws);
                 // SAFETY: shapes fixed above.
                 unsafe {
@@ -420,6 +423,21 @@ fn cmux_assign(
                         ws.acc.as_mut_ptr(),
                     );
                 }
+                for oc in 0..7 {
+                    let e = acc.ext_mut(oc);
+                    // SAFETY: shapes fixed above (256-spectra, 512-ext components).
+                    unsafe {
+                        let sp: &[f64; 256] =
+                            &*(ws.acc.as_ptr().add(oc * 256) as *const [f64; 256]);
+                        let o: &mut [f64; 512] = &mut *(e.as_mut_ptr() as *mut [f64; 512]);
+                        if oc < 6 {
+                            fft_gen::inv_set128(sp, o);
+                        } else {
+                            fft_gen::inv_add128(sp, o);
+                        }
+                    }
+                }
+                return;
             } else {
                 // Whole forward half in one kernel: 7 digit-extracting FFTs + the 7×7
                 // MAC, spectra never leaving registers (no specs buffer round-trip).
@@ -447,12 +465,24 @@ fn cmux_assign(
                 }
             }
             for oc in 0..7 {
-                fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], acc.ext_mut(oc));
+                let e = acc.ext_mut(oc);
+                if last {
+                    // SAFETY: acc slice is 256, ext component 512 (shapes fixed above).
+                    unsafe {
+                        let sp: &[f64; 256] =
+                            &*(ws.acc.as_ptr().add(oc * 256) as *const [f64; 256]);
+                        let o: &mut [f64; 512] = &mut *(e.as_mut_ptr() as *mut [f64; 512]);
+                        fft_gen::inv_add_last128(sp, o);
+                    }
+                } else {
+                    fft.inverse_add_into(&ws.acc[oc * 256..(oc + 1) * 256], e);
+                }
             }
             return;
         }
     }
 
+    let _ = last; // generic path only maintains the upper copy anyway
     let base = 1u64 << baselog;
     let mask = base - 1;
     let half = (base >> 1) as i64;
@@ -737,7 +767,8 @@ fn build_rotated_body(p: &Params, lut: &Lut, b_tilde: usize) -> Vec<f64> {
     let box_size = n / p_eff;
     let delta = p.delta();
     let two_n = 2 * n;
-    // out[j] = ±tv[src] with src = (j + b̃ + box/2) mod 2n (negacyclic sign)
+    // out[j] = ±tv[src] with src = (j + b̃ + box/2) mod 2n (negacyclic sign); written
+    // straight into the [−acc | acc] extension component.
     let shift = (b_tilde + box_size / 2) % two_n;
     let mut body = vec![0.0f64; n];
     for (j, b) in body.iter_mut().enumerate() {
@@ -771,13 +802,17 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
 
     // 2. Blind rotation: n fused in-place CMux steps, reusing scratch buffers.
     let mut ws = FftWs::new(p, fft.spectrum_len());
+    let last_idx = (0..p.n)
+        .rev()
+        .find(|&i| mod_switch(ct.a[i], log2_2n) != 0)
+        .unwrap_or(0);
     let mut first = true;
-    for (ai, bsk_i) in ct.a.iter().zip(&sk.bsk) {
+    for (i, (ai, bsk_i)) in ct.a.iter().zip(&sk.bsk).enumerate() {
         let a_tilde = mod_switch(*ai, log2_2n);
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first);
+        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first, i == last_idx);
         first = false;
     }
 
