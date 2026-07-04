@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 119148214** (@10d9e, entry 0042)
+**Current record: 119145067** (@10d9e, entry 0043)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -69,3 +69,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0040 | 2026-07-04 | @10d9e | 120482026 | -3008943 (new record) | `f9b86ab` | [0040](history/entries/0040--10d9e.md) | Even/odd split accumulator layout + scratch micro-shaves (−2.4% gas) Store each … |
 | 0041 | 2026-07-04 | @10d9e | 120301658 | -180368 (new record) | `d7f5972` | [0041](history/entries/0041--10d9e.md) | SIMD digit extraction and sample-extract on the split layout (−67k gas) Key-swit… |
 | 0042 | 2026-07-04 | @10d9e | 119148214 | -1153444 (new record) | `6730d81` | [0042](history/entries/0042--10d9e.md) | SIMD digit/read-out lanes + 16-coordinate key-switch batching (−0.15% gas) Three… |
+| 0043 | 2026-07-04 | @10d9e | 119145067 | -3147 (new record) | `a5da4df` | [0043](history/entries/0043--10d9e.md) | Fused first/last-CMux inverse variants (−3.1k gas) The boundary CMuxes get the s… |
