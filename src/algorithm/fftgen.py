@@ -409,6 +409,33 @@ def emit_megamac(kp1):
     print("\n".join(lines))
     print()
 
+def emit_mac_first(kp1):
+    """First-CMux MAC: the accumulator mask is all-zero, so only the body component
+    (i = kp1−1) has nonzero digits — one spectrum drives all kp1 output columns,
+    overwriting the accumulators."""
+    _ctr[0] = 0
+    lines.clear()
+    i = kp1 - 1
+    emit(f"/// First-CMux MAC: only the body spectrum (component {i}) is nonzero; its")
+    emit(f"/// {kp1} row products overwrite the accumulators (no zeroing, no adds).")
+    emit(f"/// SAFETY: spec 256 f64; rows {kp1}·{kp1}×256 f64; accs {kp1}×256 f64; +simd128.")
+    emit(f"pub unsafe fn mac_body{kp1}_128(spec: *const f64, rows: *const f64, accs: *mut f64) {{")
+    for k in range(64):
+        ko = k * 2
+        sr = v(); emit(f"    let {sr} = v128_load(spec.add({ko}) as *const v128);")
+        si = v(); emit(f"    let {si} = v128_load(spec.add({128 + ko}) as *const v128);")
+        for oc in range(kp1):
+            ro = (i * kp1 + oc) * 256 + ko
+            yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
+            yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
+            prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({sr}, {yr}), f64x2_mul({si}, {yi}));")
+            pii = v(); emit(f"    let {pii} = f64x2_add(f64x2_mul({sr}, {yi}), f64x2_mul({si}, {yr}));")
+            emit(f"    v128_store(accs.add({oc * 256 + ko}) as *mut v128, {prr});")
+            emit(f"    v128_store(accs.add({oc * 256 + 128 + ko}) as *mut v128, {pii});")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ksmac_xb(n, levels):
     """Fused key-switch column MAC over rows of length n+1 ([a | b]): one pass applies
     all `levels` rows of one input coordinate to the n `a` lanes AND the body term
@@ -493,6 +520,7 @@ print("use core::arch::wasm32::*;")
 print()
 emit_fwd()
 emit_megamac(7)
+emit_mac_first(7)
 emit_inv()
 emit_ksmac(576)
 emit_ksmac_xb(576, 6)
