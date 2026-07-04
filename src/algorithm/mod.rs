@@ -694,14 +694,45 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
         for i in 0..p.k {
             let e = glwe.ext(i);
             a[i * n] = torus_u64(e[128]);
-            // a[i·n + j] = torus(−acc[n−j]); parity(n−j) = parity(j).
-            // even j = 2v: −acc[2(128−v)] = −e[128 + 128−v] = −e[256−v]
-            // odd  j = 2v+1: −acc[2(127−v)+1] = −e[384 + 127−v] = −e[511−v]
-            for v_ in 1..128 {
-                a[i * n + 2 * v_] = torus_u64(-e[256 - v_]);
+            // a[i·n + j] = torus(−acc[n−j]); parity(n−j) = parity(j):
+            // even j = 2v: −e[256−v]; odd j = 2v+1: −e[511−v] — both reversed
+            // contiguous windows, two lanes per pass.
+            #[cfg(target_arch = "wasm32")]
+            // SAFETY: +simd128 always on; window/store indices stay in-bounds.
+            unsafe {
+                use core::arch::wasm32::*;
+                let two64 = f64x2_splat(18446744073709551616.0);
+                let ep = e.as_ptr();
+                let out = a.as_mut_ptr().add(i * n);
+                for (src, jbase) in [(256usize, 2usize), (511, 1)] {
+                    // lanes v, v+1 read e[src−v], e[src−v−1]
+                    let vmax = if src == 256 { 127 } else { 128 };
+                    let start = if src == 256 { 1 } else { 0 };
+                    let mut v_ = start;
+                    while v_ + 1 < start + vmax {
+                        let raw = v128_load(ep.add(src - v_ - 1) as *const v128);
+                        let x = f64x2_neg(i64x2_shuffle::<1, 0>(raw, raw));
+                        let q = f64x2_nearest(x);
+                        let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two64));
+                        let j0 = jbase + 2 * (v_ - start);
+                        *out.add(j0) = f64x2_extract_lane::<0>(r) as i64 as u64;
+                        *out.add(j0 + 2) = f64x2_extract_lane::<1>(r) as i64 as u64;
+                        v_ += 2;
+                    }
+                    while v_ < start + vmax {
+                        *out.add(jbase + 2 * (v_ - start)) = torus_u64(-e[src - v_]);
+                        v_ += 1;
+                    }
+                }
             }
-            for v_ in 0..128 {
-                a[i * n + 2 * v_ + 1] = torus_u64(-e[511 - v_]);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                for v_ in 1..128 {
+                    a[i * n + 2 * v_] = torus_u64(-e[256 - v_]);
+                }
+                for v_ in 0..128 {
+                    a[i * n + 2 * v_ + 1] = torus_u64(-e[511 - v_]);
+                }
             }
         }
         return Lwe {
@@ -746,17 +777,38 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
                 }
                 o
             };
-            let mut d48 = [0i64; 48];
-            for (g, oct) in ct.a.chunks_exact(8).enumerate() {
+            let mut d48 = [0i64; 96];
+            for (g, oct) in ct.a.chunks_exact(16).enumerate() {
+                // Two coordinates per pass: digit shifts/masks in i64x2 lanes, stored
+                // pair-major (the kernel's splat offsets are generated to match).
+                // SAFETY: +simd128 always on; oct has 8 elements, d48 has 48.
+                #[cfg(target_arch = "wasm32")]
+                unsafe {
+                    use core::arch::wasm32::*;
+                    let koffv = i64x2_splat(KOFF as i64);
+                    let three = i64x2_splat(3);
+                    let two = i64x2_splat(2);
+                    let ap = oct.as_ptr();
+                    let dp = d48.as_mut_ptr();
+                    for p_ in 0..8 {
+                        let v = i64x2_add(v128_load(ap.add(2 * p_) as *const v128), koffv);
+                        for lev in 0..6 {
+                            let d = i64x2_sub(v128_and(u64x2_shr(v, 62 - 2 * lev as u32), three), two);
+                            v128_store(dp.add(2 * (p_ * 6 + lev)) as *mut v128, d);
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 for (c, aj) in oct.iter().enumerate() {
                     let v = aj.wrapping_add(KOFF);
                     for lev in 0..6 {
-                        d48[c * 6 + lev] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
+                        let (p_, delta) = (c / 2, c % 2);
+                        d48[2 * (p_ * 6 + lev) + delta] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
                     }
                 }
-                // SAFETY: shapes fixed above; the 48 rows of 8 coordinates are contiguous.
+                // SAFETY: shapes fixed above; the 96 rows of 16 coordinates are contiguous.
                 unsafe {
-                    fft_gen::ks_mac576b_x6x8(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 48 * 577), &d48);
+                    fft_gen::ks_mac576b_x6x16(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 96 * 577), &d48);
                 }
             }
             let b = ab[576];
