@@ -21,7 +21,7 @@
 
 pub mod fft; // pub so out-of-crate gas profiling can meter individual kernels
 #[cfg(target_arch = "wasm32")]
-pub(crate) mod fft_gen; // generated fully-unrolled M=128 kernels (see fftgen.py)
+pub mod fft_gen; // generated fully-unrolled M=128 kernels (see fftgen.py); pub for gas profiling
 
 use crate::harness::{Lut, Lwe, Params, Rng, SecretKey};
 use fft::{fma, NegacyclicFft};
@@ -235,10 +235,12 @@ pub struct ServerKey {
     params: Params,
     fft: NegacyclicFft,
     bsk: Vec<GgswFourier>,
-    /// Key-switch key, flattened: row `(j·ℓ_ks + lev)` is `a` at `[row·n .. row·n+n]`
-    /// with body `ksk_b[row]` — contiguous so the hot row-MAC needs no per-row derefs.
-    ksk_a: Vec<u64>,
-    ksk_b: Vec<u64>,
+    /// Key-switch key **mod 2^32**, block layout: per 16-coordinate block,
+    /// [96 a-rows (each zero-padded to n4 = 4⌈n/4⌉) | 96 b values quad-major].
+    /// The whole key-switch runs in q' = 2^32: the centered rounding residuals of the
+    /// rows and the extracted LWE land ≥20 bits below the 2^57-q-scale noise floor,
+    /// and every MAC rides 4 u32 lanes per v128 instead of 2 u64 lanes.
+    ksk_a: Vec<u32>,
 }
 
 /// The parameter set this submission targets. Must clear the harness's ≥128-bit security
@@ -297,22 +299,24 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         .collect();
 
     let rows = glwe_flat.len() * params.ks_l;
-    // Block layout for the whole-key-switch kernel: per 16-coordinate block,
-    // [96 a-rows (n each) | 96 b values in pair-major order] — a-rows at stride n,
-    // b values contiguous so the kernel's body tail rides i64x2.
-    let mut ksk_a = Vec::with_capacity(rows * (params.n + 1));
-    let mut ksk_b = Vec::with_capacity(rows);
+    // Block layout for the whole-key-switch kernel, all mod 2^32: per 16-coordinate
+    // block, [96 a-rows (zero-padded to n4 each) | 96 b values in quad-major order] —
+    // rows are encrypted at q = 2^64 and centered-rounded to u32 (the residual is
+    // uniform ±2^31, ≥20 bits under the noise floor once multiplied by the digits).
+    let n4 = (params.n + 3) / 4 * 4;
+    let mut ksk_a = Vec::with_capacity(rows * n4 + rows);
     let coords_per_block = 16.min(glwe_flat.len());
+    let r32 = |x: u64| (x.wrapping_add(1u64 << 31) >> 32) as u32;
     for blk in glwe_flat.chunks(coords_per_block) {
-        let mut b_block = vec![0u64; blk.len() * params.ks_l];
+        let mut b_block = vec![0u32; blk.len() * params.ks_l];
         for (c, &keybit) in blk.iter().enumerate() {
             for lev in 0..params.ks_l {
                 let weight = KS_SCHED[lev].3;
                 let row = lwe_encrypt_raw(&params, &sk.lwe, keybit.wrapping_mul(weight), &mut rng);
-                ksk_a.extend_from_slice(&row.a);
-                let (p_, delta) = (c / 2, c % 2);
-                b_block[2 * (p_ * params.ks_l + lev) + delta] = row.b;
-                ksk_b.push(row.b);
+                ksk_a.extend(row.a.iter().map(|&x| r32(x)));
+                ksk_a.extend(std::iter::repeat(0u32).take(n4 - params.n));
+                let (q_, delta) = (c / 4, c % 4);
+                b_block[4 * (q_ * params.ks_l + lev) + delta] = r32(row.b);
             }
         }
         ksk_a.extend_from_slice(&b_block);
@@ -323,7 +327,6 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         fft,
         bsk,
         ksk_a,
-        ksk_b,
     }
 }
 
@@ -704,18 +707,30 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
     }
 }
 
+/// Mod-1 read-out of one torus-scale f64 coefficient **at q' = 2^32** (the key-switch
+/// modulus): the mod-switch to q' is free — it is the same rounded read-out with a
+/// 2^32 scale constant. Centered rounding keeps the mod-switch residual (±2^31 at
+/// q-scale, ~2^35 after the key sum) ≥20 bits under the 2^57 noise floor.
+#[inline]
+fn torus_u32(x: f64) -> u32 {
+    const TWO32: f64 = 4294967296.0; // 2^32
+    let q = x.round_ties_even();
+    ((x - q) * TWO32).round_ties_even() as i64 as u32
+}
+
 /// Extract the constant coefficient of the f64 accumulator into an LWE under the
-/// flattened GLWE key (one mod-1 read-out per coefficient, once per bootstrap).
-/// On the generated path the components are in split [E|O] layout: acc[2u] = ext[128+u],
-/// acc[2u+1] = ext[384+u].
-fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
+/// flattened GLWE key, directly **mod 2^32** for the u32 key-switch (one mod-1
+/// read-out per coefficient, once per bootstrap; the q → 2^32 mod-switch is folded
+/// into the read-out constant). On the generated path the components are in split
+/// [E|O] layout: acc[2u] = ext[128+u], acc[2u+1] = ext[384+u].
+fn sample_extract32(p: &Params, glwe: &GlweAcc) -> (Vec<u32>, u32) {
     let n = p.poly;
-    let mut a = vec![0u64; p.k * n];
+    let mut a = vec![0u32; p.k * n];
     let gen_path = cfg!(target_arch = "wasm32") && p.k == 6 && n == 256;
     if gen_path {
         for i in 0..p.k {
             let e = glwe.ext(i);
-            a[i * n] = torus_u64(-e[0]); // acc[0] = −(E-lo[0])
+            a[i * n] = torus_u32(-e[0]); // acc[0] = −(E-lo[0])
             // a[i·n + j] = torus(−acc[n−j]) read NEGATION-FREE from the −acc mirror
             // (the last-CMux inverse maintains the lower copy): even j = 2v: e[128−v];
             // odd j = 2v+1: e[383−v] — reversed contiguous windows, two lanes per pass.
@@ -723,7 +738,7 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
             // SAFETY: +simd128 always on; window/store indices stay in-bounds.
             unsafe {
                 use core::arch::wasm32::*;
-                let two64 = f64x2_splat(18446744073709551616.0);
+                let two32 = f64x2_splat(4294967296.0);
                 let ep = e.as_ptr();
                 let out = a.as_mut_ptr().add(i * n);
                 for (src, jbase) in [(128usize, 2usize), (383, 1)] {
@@ -735,14 +750,14 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
                         let raw = v128_load(ep.add(src - v_ - 1) as *const v128);
                         let x = i64x2_shuffle::<1, 0>(raw, raw);
                         let q = f64x2_nearest(x);
-                        let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two64));
+                        let r = f64x2_nearest(f64x2_mul(f64x2_sub(x, q), two32));
                         let j0 = jbase + 2 * (v_ - start);
-                        *out.add(j0) = f64x2_extract_lane::<0>(r) as i64 as u64;
-                        *out.add(j0 + 2) = f64x2_extract_lane::<1>(r) as i64 as u64;
+                        *out.add(j0) = f64x2_extract_lane::<0>(r) as i64 as u32;
+                        *out.add(j0 + 2) = f64x2_extract_lane::<1>(r) as i64 as u32;
                         v_ += 2;
                     }
                     while v_ < start + vmax {
-                        *out.add(jbase + 2 * (v_ - start)) = torus_u64(e[src - v_]);
+                        *out.add(jbase + 2 * (v_ - start)) = torus_u32(e[src - v_]);
                         v_ += 1;
                     }
                 }
@@ -750,120 +765,125 @@ fn sample_extract(p: &Params, glwe: &GlweAcc) -> Lwe {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 for v_ in 1..128 {
-                    a[i * n + 2 * v_] = torus_u64(e[128 - v_]);
+                    a[i * n + 2 * v_] = torus_u32(e[128 - v_]);
                 }
                 for v_ in 0..128 {
-                    a[i * n + 2 * v_ + 1] = torus_u64(e[383 - v_]);
+                    a[i * n + 2 * v_ + 1] = torus_u32(e[383 - v_]);
                 }
             }
         }
-        return Lwe {
-            a,
-            b: torus_u64(-glwe.ext(p.k)[0]),
-        };
+        return (a, torus_u32(-glwe.ext(p.k)[0]));
     }
     for i in 0..p.k {
         let m = glwe.comp(i);
-        a[i * n] = torus_u64(m[0]);
+        a[i * n] = torus_u32(m[0]);
         for j in 1..n {
-            a[i * n + j] = torus_u64(-m[n - j]);
+            a[i * n + j] = torus_u32(-m[n - j]);
         }
     }
-    Lwe {
-        a,
-        b: torus_u64(glwe.comp(p.k)[0]),
-    }
+    let b = torus_u32(glwe.comp(p.k)[0]);
+    (a, b)
 }
 
-/// Key-switch an LWE under the flattened GLWE key (dim `k·N`) back to the input key (dim `n`).
-fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
+/// Key-switch offset constant in the q' = 2^32 domain: Σ_l center_l·2^(sh_l−32) plus
+/// the tail rounding term w_last/2 — centers every digit, rounds the kept window.
+const GKOFF32: u32 = {
+    let mut o = (KS_SCHED[5].3 >> 33) as u32; // w_last/2 in u32 units
+    let mut lev = 0;
+    while lev < 6 {
+        o = o.wrapping_add((KS_SCHED[lev].2 as u32) << (KS_SCHED[lev].0 - 32));
+        lev += 1;
+    }
+    o
+};
+
+/// Key-switch an LWE under the flattened GLWE key (dim `k·N`) back to the input key
+/// (dim `n`), entirely **mod 2^32** (see `ServerKey::ksk_a`): the extracted LWE is
+/// already u32; the output is scaled back to q = 2^64 by a plain `<< 32`.
+fn key_switch(p: &Params, ksk_a: &[u32], a32: &[u32], b32: u32) -> Lwe {
+    let n4 = (p.n + 3) / 4 * 4;
     #[cfg(target_arch = "wasm32")]
     {
-        // Whole key-switch in one generated call: 96 blocks, in-kernel SIMD digit
-        // extraction (offset trick incl. the rounding term), vectorized body tail.
-        if p.ks_l == 6 && p.n == 574 && ct.a.len() % 16 == 0 {
-            // offset = Σ_l (B_l/2)·w_l + w_last/2 (centers every digit, rounds the tail)
-            const KOFF: u64 = {
-                let mut o = KS_SCHED[5].3 >> 1;
-                let mut lev = 0;
-                while lev < 6 {
-                    o = o.wrapping_add((KS_SCHED[lev].2 as u64) << KS_SCHED[lev].0);
-                    lev += 1;
-                }
-                o
-            };
-            let mut ab = vec![0u64; 575];
-            ab[574] = ct.b;
-            // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·574 | 96].
+        // Whole key-switch in one generated call: 96 blocks, in-kernel i32x4 digit
+        // extraction (offset trick incl. the rounding term), i32x4 body tail.
+        if p.ks_l == 6 && p.n == 574 && a32.len() % 16 == 0 {
+            let mut ab = vec![0u32; n4 + 1];
+            ab[n4] = b32;
+            // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·576 | 96].
             unsafe {
-                fft_gen::ks_all574(ab.as_mut_ptr(), ksk_a.as_ptr(), ct.a.as_ptr(), KOFF);
+                fft_gen::ks_all574_u32(ab.as_mut_ptr(), ksk_a.as_ptr(), a32.as_ptr(), GKOFF32);
             }
-            let b = ab[574];
-            ab.truncate(574);
-            return Lwe { a: ab, b };
+            let b = (ab[n4] as u64) << 32;
+            return Lwe {
+                a: ab[..p.n].iter().map(|&x| (x as u64) << 32).collect(),
+                b,
+            };
         }
     }
-    let mut a = vec![0u64; p.n];
-    let mut b = ct.b;
-    let cpb = 16.min(ct.a.len());
-    let bstride = cpb * p.ks_l * (p.n + 1);
-    const GKOFF: u64 = {
-        let mut o = KS_SCHED[5].3 >> 1;
-        let mut lev = 0;
-        while lev < 6 {
-            o = o.wrapping_add((KS_SCHED[lev].2 as u64) << KS_SCHED[lev].0);
-            lev += 1;
-        }
-        o
-    };
-    for (j, aj) in ct.a.iter().enumerate() {
-        let v = aj.wrapping_add(GKOFF);
+    let mut a = vec![0u32; n4];
+    let mut b = b32;
+    let cpb = 16.min(a32.len());
+    let bstride = cpb * p.ks_l * n4 + cpb * p.ks_l;
+    for (j, aj) in a32.iter().enumerate() {
+        let v = aj.wrapping_add(GKOFF32);
         for lev in 0..p.ks_l {
             let (sh, mask_, center, _) = KS_SCHED[lev];
-            let d = (((v >> sh) & mask_) as i64) - center;
+            let d = (((v >> (sh - 32)) & mask_ as u32) as i32) - center as i32;
             if d == 0 {
                 continue; // ≈1/B of digits contribute nothing — skip the whole row
             }
-            let row = j * p.ks_l + lev;
-            b = b.wrapping_sub((d as u64).wrapping_mul(ksk_b[row]));
-            // block layout: a-row l of block g at ksk_a[g·bstride + l·n ..]
-            let (g, l) = (j / cpb, (j % cpb) * p.ks_l + lev);
-            let off = g * bstride + l * p.n;
-            ks_row_mac(&mut a, &ksk_a[off..off + p.n], d as u64);
+            // block layout: a-row l of block g at ksk_a[g·bstride + l·n4 ..]; the b
+            // value of (coord c, level lev) sits quad-major after the a-rows.
+            let (g, c) = (j / cpb, j % cpb);
+            let boff = g * bstride + cpb * p.ks_l * n4 + 4 * ((c / 4) * p.ks_l + lev) + c % 4;
+            b = b.wrapping_sub((d as u32).wrapping_mul(ksk_a[boff]));
+            let off = g * bstride + (c * p.ks_l + lev) * n4;
+            ks_row_mac32(&mut a, &ksk_a[off..off + n4], d as u32);
         }
     }
-    Lwe { a, b }
+    Lwe {
+        a: a[..p.n].iter().map(|&x| (x as u64) << 32).collect(),
+        b: (b as u64) << 32,
+    }
 }
 
-/// `a[i] -= d·r[i]` (wrapping) over the key-switch row — the harness-side hot integer
-/// loop (`kN·ℓ_ks` rows of length `n`). simd128 has a native `i64x2.mul`, so the scored
-/// build does it two lanes at a time; other targets keep the scalar form (on aarch64
-/// there is no 64-bit NEON multiply and the scalar pipes are already optimal).
+/// `a[i] -= d·r[i]` (wrapping mod 2^32) over one key-switch row — four u32 lanes per
+/// vector op on wasm (i32x4.mul) and on aarch64 NEON (vmlsq_u32); scalar elsewhere.
+/// Rows are zero-padded to a multiple of 4, so there is no tail.
 #[inline]
-fn ks_row_mac(a: &mut [u64], r: &[u64], d: u64) {
+fn ks_row_mac32(a: &mut [u32], r: &[u32], d: u32) {
     #[cfg(target_arch = "wasm32")]
     {
-        if a.len() == 574 && r.len() == 574 {
-            // SAFETY: lengths checked; straight-line generated kernel for the shipped n.
-            unsafe { fft_gen::ks_mac574(a.as_mut_ptr(), r.as_ptr(), d) };
-            return;
-        }
-        // SAFETY: the crate is always built with +simd128.
+        // SAFETY: the crate is always built with +simd128; lengths are multiples of 4.
         unsafe {
             use core::arch::wasm32::*;
             let n = a.len().min(r.len());
             let ap = a.as_mut_ptr();
             let rp = r.as_ptr();
-            let dv = i64x2_splat(d as i64);
-            let chunks = n / 2;
-            for c in 0..chunks {
-                let o = c * 2;
+            let dv = i32x4_splat(d as i32);
+            for c in 0..n / 4 {
+                let o = c * 4;
                 let rv = v128_load(rp.add(o) as *const v128);
                 let av = v128_load(ap.add(o) as *const v128);
-                v128_store(ap.add(o) as *mut v128, i64x2_sub(av, i64x2_mul(rv, dv)));
+                v128_store(ap.add(o) as *mut v128, i32x4_sub(av, i32x4_mul(rv, dv)));
             }
-            for i in chunks * 2..n {
-                a[i] = a[i].wrapping_sub(d.wrapping_mul(r[i]));
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; lengths are multiples of 4.
+        unsafe {
+            use std::arch::aarch64::*;
+            let n = a.len().min(r.len());
+            let ap = a.as_mut_ptr();
+            let rp = r.as_ptr();
+            let dv = vdupq_n_u32(d);
+            for c in 0..n / 4 {
+                let o = c * 4;
+                let rv = vld1q_u32(rp.add(o));
+                let av = vld1q_u32(ap.add(o));
+                vst1q_u32(ap.add(o), vmlsq_u32(av, rv, dv));
             }
         }
         return;
@@ -932,7 +952,8 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
         first = false;
     }
 
-    // 3. Sample-extract the constant term, then key-switch back to the input key.
-    let extracted = sample_extract(p, &acc);
-    key_switch(p, &sk.ksk_a, &sk.ksk_b, &extracted)
+    // 3. Sample-extract the constant term (already mod 2^32), then key-switch back
+    // to the input key in the u32 domain.
+    let (a32, b32) = sample_extract32(p, &acc);
+    key_switch(p, &sk.ksk_a, &a32, b32)
 }

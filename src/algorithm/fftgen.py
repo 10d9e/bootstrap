@@ -686,6 +686,75 @@ def emit_ksmac_xb(n, levels):
 # of margin; the residual stays σ≈2^55 (2^52-bounded, rounding-centered).
 KS_SCHED = [(62, 3, 2), (60, 3, 2), (58, 3, 2), (56, 3, 2), (54, 3, 2), (53, 1, 1)]
 
+# The same schedule in the q' = 2^32 key-switch domain (shifts − 32). The whole
+# key-switch runs mod 2^32: the extracted LWE and the ksk rows are centered-rounded
+# to u32 (each rounding residual lands ≥20 bits below the 2^57-q-scale noise floor),
+# and the MAC rides i32x4 — four coordinates per instruction instead of two.
+KS_SCHED32 = [(30, 3, 2), (28, 3, 2), (26, 3, 2), (24, 3, 2), (22, 3, 2), (21, 1, 1)]
+
+def emit_ks_all32(n, levels, coords, blocks):
+    """The whole key-switch in ONE kernel over q' = 2^32: an outer block loop with an
+    unrolled body — in-kernel i32x4 digit extraction (offset trick incl. the tail
+    rounding term), the fused column MAC over block-local [a-rows | b-vec] layout
+    (a-rows zero-padded to a multiple of 4; b values quad-major so the body tail
+    rides i32x4 as well). Four u32 lanes per v128 — half the gas of the u64 version."""
+    _ctr[0] = 0
+    lines.clear()
+    total = levels * coords
+    npad = (n + 3) // 4 * 4
+    bstride = total * npad + total
+    emit(f"/// Whole key-switch mod 2^32: {blocks} blocks × ({coords} coords × ℓ={levels}) in one call.")
+    emit(f"/// Block layout: [{total} a-rows({npad}, zero-padded from {n}) | b-vec({total}, quad-major)].")
+    emit(f"/// Digits are extracted in-kernel (i32x4, offset trick), the b tail is i32x4 too.")
+    emit(f"/// SAFETY: ab {npad}+1 u32; ksk {blocks}·{bstride} u32; a_ext {blocks}·{coords} u32; +simd128.")
+    emit(f"pub unsafe fn ks_all{n}_u32(ab: *mut u32, ksk: *const u32, a_ext: *const u32, koff: u32) {{")
+    emit(f"    let mut d = [0i32; {total}];")
+    emit(f"    let mut bacc = i32x4_splat(0);")
+    emit(f"    for g in 0..{blocks}usize {{")
+    emit(f"        let rows = ksk.add(g * {bstride});")
+    emit(f"        let av = a_ext.add(g * {coords});")
+    emit(f"        let dp = d.as_mut_ptr();")
+    emit(f"        let koffv = i32x4_splat(koff as i32);")
+    emit(f"        let m3 = i32x4_splat(3);")
+    emit(f"        let c2 = i32x4_splat(2);")
+    emit(f"        let m1 = i32x4_splat(1);")
+    emit(f"        let c1 = i32x4_splat(1);")
+    for q_ in range(coords // 4):
+        emit(f"        {{")
+        emit(f"            let v = i32x4_add(v128_load(av.add({4 * q_}) as *const v128), koffv);")
+        for lev in range(levels):
+            sh, mk, ct_ = KS_SCHED32[lev]
+            emit(f"            v128_store(dp.add({4 * (q_ * levels + lev)}) as *mut v128, i32x4_sub(v128_and(u32x4_shr(v, {sh}), m{mk}), c{ct_}));")
+        emit(f"        }}")
+    # splats: row l = coord c, level lev with c = 4q+delta stored at d[4*(q*levels+lev)+delta]
+    for l in range(total):
+        c, lev = divmod(l, levels)
+        q_, delta = divmod(c, 4)
+        emit(f"        let d{l} = i32x4_splat(d[{4 * (q_ * levels + lev) + delta}]);")
+    for o in range(0, npad, 4):
+        av2 = load("ab", o)
+        acc = av2
+        for l in range(total):
+            rv = load("rows", l * npad + o)
+            t = v(); emit(f"        let {t} = i32x4_sub({acc}, i32x4_mul({rv}, d{l}));")
+            acc = t
+        emit(f"        v128_store(ab.add({o}) as *mut v128, {acc});")
+    # vectorized b tail: b_acc -= Σ d_quad · b_quad
+    emit(f"        let bv = rows.add({total * npad});")
+    emit(f"        let ddp = d.as_ptr();")
+    for u in range(0, total, 4):
+        emit(f"        bacc = i32x4_sub(bacc, i32x4_mul(v128_load(bv.add({u}) as *const v128), v128_load(ddp.add({u}) as *const v128)));")
+    emit(f"    }}")
+    emit(f"    let b = (*ab.add({npad}))")
+    emit(f"        .wrapping_add(i32x4_extract_lane::<0>(bacc) as u32)")
+    emit(f"        .wrapping_add(i32x4_extract_lane::<1>(bacc) as u32)")
+    emit(f"        .wrapping_add(i32x4_extract_lane::<2>(bacc) as u32)")
+    emit(f"        .wrapping_add(i32x4_extract_lane::<3>(bacc) as u32);")
+    emit(f"    *ab.add({npad}) = b;")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_ks_all(n, levels, coords, blocks):
     """The whole key-switch in ONE kernel: an outer block loop with an unrolled body —
     in-kernel SIMD digit extraction, the fused column MAC over block-local [a-rows |
@@ -918,5 +987,4 @@ emit_inv(overwrite=True)
 emit_inv7(7)
 emit_inv7(7, mode="first")
 emit_inv7(7, mode="last")
-emit_ksmac(574)
-emit_ks_all(574, 6, 16, 96)
+emit_ks_all32(574, 6, 16, 96)
