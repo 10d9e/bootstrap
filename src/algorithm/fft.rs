@@ -313,11 +313,12 @@ impl NegacyclicFft {
         let Scratch { re, im } = &mut *sc;
         #[cfg(target_arch = "wasm32")]
         {
-            if m == 128 && spec.len() == 256 && out.len() == 256 {
-                // SAFETY: sizes checked; the generated straight-line kernel assumes M=128.
+            if m == 128 && spec.len() == 256 && out.len() == 512 {
+                // SAFETY: sizes checked; the generated kernel assumes M=128 and an
+                // [−acc | acc] extension component of 512 f64 (writes both copies).
                 unsafe {
                     let sp: &[f64; 256] = &*(spec.as_ptr() as *const [f64; 256]);
-                    let o: &mut [f64; 256] = &mut *(out.as_mut_ptr() as *mut [f64; 256]);
+                    let o: &mut [f64; 512] = &mut *(out.as_mut_ptr() as *mut [f64; 512]);
                     super::fft_gen::inv_add128(sp, o);
                 }
                 return;

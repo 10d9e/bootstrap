@@ -293,6 +293,84 @@ def emit_fwd(mac_rows=None, first=False):
     print("\n".join(lines))
     print()
 
+def emit_fwd_ext(negated):
+    """Forward FFT with the gadget digit extraction fused into the pack step: the
+    rotated values are a contiguous window `rot` into the [−acc | acc] extension
+    buffer, the direct values sit at literal offset 256 in `ext`. `negated` folds the
+    r ≥ N sign flip into the scale constant (digits of −(w+c))."""
+    _ctr[0] = 0
+    lines.clear()
+    var = "b" if negated else "a"
+    emit(f"/// Forward FFT with inline digit extraction ({'r ≥ N: negated window' if negated else 'r < N'}):")
+    emit(f"/// digits of (rot − acc) are computed in the pack step from the [−acc|acc]")
+    emit(f"/// extension buffer — no digit buffer, no separate decompose pass.")
+    emit(f"/// SAFETY: ext 512 f64 ([−acc|acc]); rot points into ext with 256 readable; +simd128.")
+    emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, rot: *const f64, base: f64, spec: &mut [f64; 256]) {{")
+    emit("    let spec = spec.as_mut_ptr();")
+    emit("    let mut re_buf = [0.0f64; 128];")
+    emit("    let mut im_buf = [0.0f64; 128];")
+    emit("    let mut nre_buf = [0.0f64; 128];")
+    emit("    let mut nim_buf = [0.0f64; 128];")
+    emit("    let re = re_buf.as_mut_ptr();")
+    emit("    let im = im_buf.as_mut_ptr();")
+    emit("    let nre = nre_buf.as_mut_ptr();")
+    emit("    let nim = nim_buf.as_mut_ptr();")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    inv64 = -5.421010862427522e-20 if negated else 5.421010862427522e-20
+    emit(f"    let invv = f64x2_splat({fl(inv64)});")
+    emit("    let basev = f64x2_splat(base);")
+    for q in range(HALF // 4):
+        vals = []
+        for t in range(4 * q, 4 * q + 4):
+            r = rev6(t)
+            tw = [complex(math.cos(-math.pi * (2 * r + u) / M), math.sin(-math.pi * (2 * r + u) / M)) for u in (0, 1)]
+            digs = []
+            for half_ in (0, 2):
+                rv = load("rot", 4 * r + half_)
+                cv = load("ext", 256 + 4 * r + half_)
+                op = "f64x2_add" if negated else "f64x2_sub"
+                t0 = v(); emit(f"    let {t0} = f64x2_mul({op}({rv}, {cv}), invv);")
+                y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
+                d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
+                digs.append(d)
+            cr = v(); emit(f"    let {cr} = i64x2_shuffle::<0, 2>({digs[0]}, {digs[1]});")
+            ci = v(); emit(f"    let {ci} = i64x2_shuffle::<1, 3>({digs[0]}, {digs[1]});")
+            vals.append(cmul_const(cr, ci, tw[0], tw[1]))
+        outs = h1_butterfly(vals, forward=True)
+        for idx2, out_pair in enumerate(outs):
+            store("re", 2 * (4 * q + idx2), out_pair[0])
+            store("im", 2 * (4 * q + idx2), out_pair[1])
+    emit_vstages(forward=True, skip_h1=True)
+    emit_cross(forward=True)
+    emit("    let half_c = f64x2_splat(0.5f64);")
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k
+        om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+        omp = [w * complex(0.0, -0.5) for w in om]
+        ckr, cki = load("nre", k), load("nim", k)
+        rr, ri = load("nre", kb), load("nim", kb)
+        cmr = revlanes(rr)
+        cmi = revlanes(ri)
+        ur = add(ckr, cmr)
+        ui = sub(cki, cmi)
+        wr = sub(ckr, cmr)
+        wi = add(cki, cmi)
+        pr, pi = cmul_const(wr, wi, omp[0], omp[1])
+        hur = v(); emit(f"    let {hur} = f64x2_mul({ur}, half_c);")
+        hui = v(); emit(f"    let {hui} = f64x2_mul({ui}, half_c);")
+        xr, xi = add(hur, pr), add(hui, pi)
+        sbr_ = sub(hur, pr)
+        sbi_ = sub(hui, pi)
+        ybr = revlanes(sbr_)
+        ybi = neg(revlanes(sbi_))
+        store("spec", k, xr)
+        store("spec", M + k, xi)
+        store("spec", kb, ybr)
+        store("spec", M + kb, ybi)
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_inv():
     """Inverse pipeline in the vertical layout: omega-manip writes straight to slots
     (rev7(k+1) = rev7(k)+64 — the output pair IS one slot, plain v128 stores, no
@@ -300,10 +378,10 @@ def emit_inv():
     f64 accumulate."""
     _ctr[0] = 0
     lines.clear()
-    emit("/// Inverse of split-format `spec` accumulated into the f64-domain accumulator:")
-    emit("/// `out[j] += coeff_j` — no mod-q reduce, no f64→int convert. omega-manip lands")
-    emit("/// each output pair in one vertical slot (single v128 store).")
-    emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 256]) {")
+    emit("/// Inverse of split-format `spec` accumulated into the [−acc | acc] extension")
+    emit("/// accumulator: `out[256+j] += coeff_j`, `out[j] -= coeff_j` — both copies kept")
+    emit("/// current so the forward can read any rotation as one contiguous window.")
+    emit("pub unsafe fn inv_add128(spec: &[f64; 256], out: &mut [f64; 512]) {")
     emit("    let mut re_buf = [0.0f64; 128];")
     emit("    let mut im_buf = [0.0f64; 128];")
     emit("    let mut nre_buf = [0.0f64; 128];")
@@ -361,10 +439,14 @@ def emit_inv():
         # interleave (cr0,ci0),(cr1,ci1) back to coefficient order and f64-accumulate
         lo = v(); emit(f"    let {lo} = i64x2_shuffle::<0, 2>({cr}, {ci});")
         hi = v(); emit(f"    let {hi} = i64x2_shuffle::<1, 3>({cr}, {ci});")
-        o0 = load("out", 2 * j)
-        store("out", 2 * j, add(o0, lo))
-        o1 = load("out", 2 * j + 2)
-        store("out", 2 * j + 2, add(o1, hi))
+        o0 = load("out", 256 + 2 * j)
+        store("out", 256 + 2 * j, add(o0, lo))
+        o1 = load("out", 256 + 2 * j + 2)
+        store("out", 256 + 2 * j + 2, add(o1, hi))
+        n0 = load("out", 2 * j)
+        store("out", 2 * j, sub(n0, lo))
+        n1 = load("out", 2 * j + 2)
+        store("out", 2 * j + 2, sub(n1, hi))
     emit("}")
     print("\n".join(lines))
     print()
@@ -519,6 +601,8 @@ print('#![cfg(target_arch = "wasm32")]')
 print("use core::arch::wasm32::*;")
 print()
 emit_fwd()
+emit_fwd_ext(False)
+emit_fwd_ext(True)
 emit_megamac(7)
 emit_mac_first(7)
 emit_inv()
