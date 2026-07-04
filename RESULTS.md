@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 108156890** (@10d9e, entry 0050)
+**Current record: 108154200** (@10d9e, entry 0051)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -77,3 +77,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0048 | 2026-07-04 | @10d9e | 108266273 | -3312875 (new record) | `fa3dda0` | [0048](history/entries/0048--10d9e.md) | Second halving of the key-switch modulus, 2^32 → 2^16: every MAC rides eight u16… |
 | 0049 | 2026-07-04 | @10d9e | 108246436 | -19837 (new record) | `a7a9549` | [0049](history/entries/0049--10d9e.md) | Three small independent shaves. (1) After the final CMux, sample-extract reads e… |
 | 0050 | 2026-07-04 | @10d9e | 108156890 | -89546 (new record) | `66a3549` | [0050](history/entries/0050--10d9e.md) | After the last CMux, the inverse pipeline wrote 6×256 f64 lower-copy values into… |
+| 0051 | 2026-07-04 | @10d9e | 108154200 | -2690 (new record) | `9060665` | [0051](history/entries/0051--10d9e.md) | The key-switch output was scaled back to q = 2^64 by a Rust iterator (map + coll… |
