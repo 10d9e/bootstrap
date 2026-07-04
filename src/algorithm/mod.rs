@@ -393,7 +393,6 @@ fn cmux_assign(
         }
     }
 
-    let _ = base_f;
     let base = 1u64 << baselog;
     let mask = base - 1;
     let half = (base >> 1) as i64;
@@ -401,13 +400,18 @@ fn cmux_assign(
     ws.acc.iter_mut().for_each(|x| *x = 0.0);
     for i in 0..kp1 {
         let comp = acc.comp(i);
-        // Generic shapes: rebuild the rotated difference mod q in u64 from the f64
-        // accumulator, then the usual branchless multi-level digit extraction.
-        rot_diff_u64(comp, r, &mut ws.diff);
-        for lev in 0..l {
-            let shift = 64 - (lev as u32 + 1) * baselog;
-            for (d, &v) in ws.digits[lev].iter_mut().zip(ws.diff.iter()) {
-                *d = ((((v.wrapping_add(offset) >> shift) & mask) as i64) - half) as f64;
+        if l == 1 {
+            // Single-level gadget: pure-f64 digit extraction (vectorized on every target).
+            decompose_rot_diff(comp, r, base_f, &mut ws.digits[0]);
+        } else {
+            // Generic shapes: rebuild the rotated difference mod q in u64 from the f64
+            // accumulator, then the usual branchless multi-level digit extraction.
+            rot_diff_u64(comp, r, &mut ws.diff);
+            for lev in 0..l {
+                let shift = 64 - (lev as u32 + 1) * baselog;
+                for (d, &v) in ws.digits[lev].iter_mut().zip(ws.diff.iter()) {
+                    *d = ((((v.wrapping_add(offset) >> shift) & mask) as i64) - half) as f64;
+                }
             }
         }
         for j in 0..l {
@@ -455,7 +459,6 @@ fn rot_diff_u64(src: &[f64], r: usize, dst: &mut [u64]) {
 /// value `x` is `round(frac(x·2^-64)·B)` — a mod-1 reduce and a scale-round, all vector
 /// ops, no integer conversion anywhere. The negacyclic rotation splits into two
 /// contiguous regions (`X^{n+r'} = −X^{r'}`), each a straight vectorizable loop.
-#[cfg(target_arch = "wasm32")]
 #[inline]
 fn decompose_rot_diff(src: &[f64], r: usize, base: f64, dst: &mut [f64]) {
     let n = src.len();
@@ -473,8 +476,8 @@ fn decompose_rot_diff(src: &[f64], r: usize, base: f64, dst: &mut [f64]) {
 
 /// One contiguous region of the rotated-diff digit extraction, pure f64:
 /// `dst[i] = round(frac((±rot[i] − c[i])·2^-64)·B)` (`NEG` selects the wrapped region's
-/// sign). Two f64x2 lanes per iteration in the scored build, scalar elsewhere.
-#[cfg(target_arch = "wasm32")]
+/// sign). Two f64x2 lanes per iteration in the scored build, NEON on aarch64,
+/// scalar elsewhere.
 #[inline]
 fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base: f64) {
     const INV64: f64 = 5.421010862427522e-20; // 2^-64
@@ -500,6 +503,37 @@ fn decomp_region<const NEG: bool>(rot: &[f64], c: &[f64], dst: &mut [f64], base:
                 let t = f64x2_mul(f64x2_sub(rv, cv), invv);
                 let y = f64x2_sub(t, f64x2_nearest(t));
                 v128_store(dp.add(o) as *mut v128, f64x2_nearest(f64x2_mul(y, basev)));
+            }
+            for i in chunks * 2..len {
+                let rv = if NEG { -rot[i] } else { rot[i] };
+                let t = (rv - c[i]) * INV64;
+                let y = t - t.round_ties_even();
+                dst[i] = (y * base).round_ties_even();
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; slices have length ≥ len.
+        unsafe {
+            use std::arch::aarch64::*;
+            let rp = rot.as_ptr();
+            let cp = c.as_ptr();
+            let dp = dst.as_mut_ptr();
+            let invv = vdupq_n_f64(INV64);
+            let basev = vdupq_n_f64(base);
+            let chunks = len / 2;
+            for k in 0..chunks {
+                let o = k * 2;
+                let mut rv = vld1q_f64(rp.add(o));
+                if NEG {
+                    rv = vnegq_f64(rv);
+                }
+                let cv = vld1q_f64(cp.add(o));
+                let t = vmulq_f64(vsubq_f64(rv, cv), invv);
+                let y = vsubq_f64(t, vrndnq_f64(t));
+                vst1q_f64(dp.add(o), vrndnq_f64(vmulq_f64(y, basev)));
             }
             for i in chunks * 2..len {
                 let rv = if NEG { -rot[i] } else { rot[i] };

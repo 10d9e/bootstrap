@@ -458,6 +458,13 @@ mod simd {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn twist_pack_f64(coeffs: &[f64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if m >= 2 {
+                unsafe { neon_twist_pack_f64(coeffs, tr, ti, bitrev, re, im, m) };
+                return;
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if m >= 2 {
@@ -467,6 +474,41 @@ mod simd {
         }
         #[allow(unreachable_code)]
         for j in 0..m {
+            let cr = coeffs[2 * j];
+            let ci = coeffs[2 * j + 1];
+            let r = bitrev[j] as usize;
+            re[r] = cr * tr[j] - ci * ti[j];
+            im[r] = cr * ti[j] + ci * tr[j];
+        }
+    }
+
+    /// NEON twist-pack over f64 digits: `vld2q_f64` deinterleave, cmul, bit-reversed
+    /// lane-extract scatter.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn neon_twist_pack_f64(coeffs: &[f64], tr: &[f64], ti: &[f64], bitrev: &[u32], re: &mut [f64], im: &mut [f64], m: usize) {
+        use std::arch::aarch64::*;
+        let cp = coeffs.as_ptr();
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let v = vld2q_f64(cp.add(2 * o)); // .0 = evens, .1 = odds
+            let (cr, ci) = (v.0, v.1);
+            let trv = vld1q_f64(tr.as_ptr().add(o));
+            let tiv = vld1q_f64(ti.as_ptr().add(o));
+            let pr = vfmsq_f64(vmulq_f64(cr, trv), ci, tiv);
+            let pi = vfmaq_f64(vmulq_f64(cr, tiv), ci, trv);
+            let r0 = *bitrev.get_unchecked(o) as usize;
+            let r1 = *bitrev.get_unchecked(o + 1) as usize;
+            *rp.add(r0) = vgetq_lane_f64::<0>(pr);
+            *rp.add(r1) = vgetq_lane_f64::<1>(pr);
+            *ip.add(r0) = vgetq_lane_f64::<0>(pi);
+            *ip.add(r1) = vgetq_lane_f64::<1>(pi);
+        }
+        for j in chunks * 2..m {
             let cr = coeffs[2 * j];
             let ci = coeffs[2 * j + 1];
             let r = bitrev[j] as usize;
@@ -863,6 +905,13 @@ mod simd {
     /// `out[2j] += re', out[2j+1] += im'` — no mod-q reduce, no conversion.
     #[inline]
     pub fn untwist_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [f64], m: usize) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if m >= 2 {
+                unsafe { neon_untwist_add(re, im, ur, ui, out, m) };
+                return;
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if m >= 2 {
@@ -872,6 +921,35 @@ mod simd {
         }
         #[allow(unreachable_code)]
         for j in 0..m {
+            let cr = re[j] * ur[j] - im[j] * ui[j];
+            let ci = re[j] * ui[j] + im[j] * ur[j];
+            out[2 * j] += cr;
+            out[2 * j + 1] += ci;
+        }
+    }
+
+    /// NEON untwist + f64 accumulate: cmul then `vld2q`/`vst2q` interleaved accumulate.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn neon_untwist_add(re: &[f64], im: &[f64], ur: &[f64], ui: &[f64], out: &mut [f64], m: usize) {
+        use std::arch::aarch64::*;
+        let (rp, ip) = (re.as_ptr(), im.as_ptr());
+        let (urp, uip) = (ur.as_ptr(), ui.as_ptr());
+        let op = out.as_mut_ptr();
+        let chunks = m / 2;
+        for c in 0..chunks {
+            let o = c * 2;
+            let rv = vld1q_f64(rp.add(o));
+            let iv = vld1q_f64(ip.add(o));
+            let urv = vld1q_f64(urp.add(o));
+            let uiv = vld1q_f64(uip.add(o));
+            let cr = vfmsq_f64(vmulq_f64(rv, urv), iv, uiv);
+            let ci = vfmaq_f64(vmulq_f64(rv, uiv), iv, urv);
+            let cur = vld2q_f64(op.add(2 * o));
+            let sum = float64x2x2_t(vaddq_f64(cur.0, cr), vaddq_f64(cur.1, ci));
+            vst2q_f64(op.add(2 * o), sum);
+        }
+        for j in chunks * 2..m {
             let cr = re[j] * ur[j] - im[j] * ui[j];
             let ci = re[j] * ui[j] + im[j] * ur[j];
             out[2 * j] += cr;
