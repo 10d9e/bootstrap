@@ -639,19 +639,17 @@ fn key_switch(p: &Params, ksk_a: &[u64], ksk_b: &[u64], ct: &Lwe) -> Lwe {
                 }
                 o
             };
-            for (j, aj) in ct.a.iter().enumerate() {
-                let v = aj.wrapping_add(KOFF);
-                let d6: [i64; 6] = [
-                    (((v >> 62) & 3) as i64) - 2,
-                    (((v >> 60) & 3) as i64) - 2,
-                    (((v >> 58) & 3) as i64) - 2,
-                    (((v >> 56) & 3) as i64) - 2,
-                    (((v >> 54) & 3) as i64) - 2,
-                    (((v >> 52) & 3) as i64) - 2,
-                ];
-                // SAFETY: shapes fixed above; rows for coordinate j are contiguous.
+            let mut d24 = [0i64; 24];
+            for (g, quad) in ct.a.chunks_exact(4).enumerate() {
+                for (c, aj) in quad.iter().enumerate() {
+                    let v = aj.wrapping_add(KOFF);
+                    for lev in 0..6 {
+                        d24[c * 6 + lev] = (((v >> (62 - 2 * lev)) & 3) as i64) - 2;
+                    }
+                }
+                // SAFETY: shapes fixed above; the 24 rows of 4 coordinates are contiguous.
                 unsafe {
-                    fft_gen::ks_mac576b_x6(ab.as_mut_ptr(), ksk_a.as_ptr().add(j * 6 * 577), &d6);
+                    fft_gen::ks_mac576b_x6x4(ab.as_mut_ptr(), ksk_a.as_ptr().add(g * 24 * 577), &d24);
                 }
             }
             let b = ab[576];
