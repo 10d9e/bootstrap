@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 123490969** (@10d9e, entry 0039)
+**Current record: 120482026** (@10d9e, entry 0040)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -66,3 +66,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0037 | 2026-07-04 | @10d9e | 127047397 | -225408 (new record) | `62b7b71` | [0037](history/entries/0037--10d9e.md) | Key-switch 8-coordinate batching (−0.18% gas) Same amortization as #31, doubled:… |
 | 0038 | 2026-07-04 | @10d9e | 124522365 | -2525032 (new record) | `49a9e3c` | [0038](history/entries/0038--10d9e.md) | Split-radix SSA FFT: recursion as symbol shuffling (−2.0% gas) Replace the three… |
 | 0039 | 2026-07-04 | @10d9e | 123490969 | -1031396 (new record) | `1c913fa` | [0039](history/entries/0039--10d9e.md) | Fold the untangle/omega halving into the untwist constant (−0.8% gas) The genera… |
+| 0040 | 2026-07-04 | @10d9e | 120482026 | -3008943 (new record) | `f9b86ab` | [0040](history/entries/0040--10d9e.md) | Even/odd split accumulator layout + scratch micro-shaves (−2.4% gas) Store each … |
