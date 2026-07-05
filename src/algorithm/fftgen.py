@@ -488,7 +488,7 @@ def emit_fwd7_mac(kp1):
             for oc in range(kp1):
                 accr, acci = None, None
                 for i in range(kp1):
-                    ro = (i * kp1 + oc) * 256 + grp
+                    ro = (oc * kp1 + i) * 256 + grp
                     xr, xi = specs[i]
                     yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
                     yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
@@ -610,7 +610,7 @@ def emit_megamac(kp1):
         for oc in range(kp1):
             accr, acci = None, None
             for i in range(kp1):
-                ro = (i * kp1 + oc) * 256 + ko
+                ro = (oc * kp1 + i) * 256 + ko
                 yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
                 yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
                 xr, xi = svars[i]
@@ -644,7 +644,7 @@ def emit_mac_first(kp1):
         sr = v(); emit(f"    let {sr} = v128_load(spec.add({ko}) as *const v128);")
         si = v(); emit(f"    let {si} = v128_load(spec.add({128 + ko}) as *const v128);")
         for oc in range(kp1):
-            ro = (i * kp1 + oc) * 256 + ko
+            ro = (oc * kp1 + i) * 256 + ko
             yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
             yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
             prr = v(); emit(f"    let {prr} = f64x2_sub(f64x2_mul({sr}, {yr}), f64x2_mul({si}, {yi}));")
