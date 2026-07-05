@@ -194,6 +194,33 @@ impl NegacyclicFft {
     fn stages(&self, re: &mut [f64], im: &mut [f64], forward: bool) {
         let m = self.m;
         let isign = if forward { 1.0 } else { -1.0 };
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Specialized M=128 pipeline: stage structure r4(h=1)·r4(h=4)·r4(h=16)·r2(h=64)
+            // with static trip counts, all butterflies inlined and the short h=4 stage's
+            // twiddles hoisted across its 8 blocks. Bit-identical math to the generic path.
+            if m == 128 {
+                debug_assert!(self.r4.len() == 3 && self.tail.is_some());
+                let st4 = &self.r4[1];
+                let st16 = &self.r4[2];
+                let t = self.tail.as_ref().unwrap();
+                let (wa4, w04, wa16, w016, wr, wi) = if forward {
+                    (&st4.wa_im_f, &st4.w0_im_f, &st16.wa_im_f, &st16.w0_im_f, &t.wr, &t.wi_f)
+                } else {
+                    (&st4.wa_im_i, &st4.w0_im_i, &st16.wa_im_i, &st16.w0_im_i, &t.wr, &t.wi_i)
+                };
+                // SAFETY: NEON baseline on aarch64; all slices sized for M=128.
+                unsafe {
+                    simd::stages128_neon(
+                        re, im, isign,
+                        &st4.wa_re, wa4, &st4.w0_re, w04,
+                        &st16.wa_re, wa16, &st16.w0_re, w016,
+                        wr, wi,
+                    );
+                }
+                return;
+            }
+        }
         for st in &self.r4 {
             // h=1 is twiddle-free (all ω^0): a dedicated kernel does the whole pass with
             // pure vertical SIMD (stride-4 deinterleaved loads), instead of per-block
@@ -377,21 +404,20 @@ pub fn fma(acc: &mut [f64], a: &[f64], b: &[f64]) {
 /// results are bit-identical while the accumulator column is loaded/stored once
 /// instead of seven times. `acc` is OVERWRITTEN (chain starts at 0).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn fma7_set(acc: &mut [f64], srcs: &[(*const f64, *const f64); 7], pf: *const f64, pf_len: usize) {
+pub fn fma7_set(acc: &mut [f64], srcs: &[(*const f64, *const f64)], overwrite: bool) {
     let m = acc.len() / 2;
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON baseline on aarch64; all pointers reference 2m-length buffers.
-        unsafe { fma7_neon(acc, srcs, m, pf, pf_len) };
+        unsafe { fma7_neon(acc, srcs, m, overwrite) };
         return;
     }
-    let _ = (pf, pf_len);
     #[allow(unreachable_code)]
     {
         let (ar, ai) = acc.split_at_mut(m);
         for j in 0..m {
-            let mut cr = 0.0f64;
-            let mut ci = 0.0f64;
+            let mut cr = if overwrite { 0.0f64 } else { ar[j] };
+            let mut ci = if overwrite { 0.0f64 } else { ai[j] };
             for &(s, r) in srcs {
                 // SAFETY: caller guarantees 2m-length buffers.
                 let (xr, xi) = unsafe { (*s.add(j), *s.add(m + j)) };
@@ -407,25 +433,27 @@ pub fn fma7_set(acc: &mut [f64], srcs: &[(*const f64, *const f64); 7], pf: *cons
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn fma7_neon(
-    acc: &mut [f64],
-    srcs: &[(*const f64, *const f64); 7],
-    m: usize,
-    pf: *const f64,
-    pf_len: usize,
-) {
+unsafe fn fma7_neon(acc: &mut [f64], srcs: &[(*const f64, *const f64)], m: usize, overwrite: bool) {
     use std::arch::aarch64::*;
     let ap = acc.as_mut_ptr();
-    // four independent chains (4 bins, re+im) per pass: ILP across the 14-deep
-    // fma dependency chains. Each pass also issues four spread-out L2 prefetches
-    // of the NEXT slab (bursts of prfm get dropped; a slow drip does not).
-    let _ = (pf, pf_len);
+    // four independent chains (4 bins, re+im) per pass: ILP across the deep
+    // fma dependency chains. Split calls (prefix overwrite + suffix accumulate)
+    // produce bit-identical results to one fused chain: the memory round-trip
+    // between them is exact.
     let mut o = 0usize;
     while o + 4 <= m {
-        let mut ar0 = vdupq_n_f64(0.0);
-        let mut ar1 = vdupq_n_f64(0.0);
-        let mut ai0 = vdupq_n_f64(0.0);
-        let mut ai1 = vdupq_n_f64(0.0);
+        let (mut ar0, mut ar1, mut ai0, mut ai1);
+        if overwrite {
+            ar0 = vdupq_n_f64(0.0);
+            ar1 = vdupq_n_f64(0.0);
+            ai0 = vdupq_n_f64(0.0);
+            ai1 = vdupq_n_f64(0.0);
+        } else {
+            ar0 = vld1q_f64(ap.add(o));
+            ar1 = vld1q_f64(ap.add(o + 2));
+            ai0 = vld1q_f64(ap.add(m + o));
+            ai1 = vld1q_f64(ap.add(m + o + 2));
+        }
         for &(s, r) in srcs {
             let xr0 = vld1q_f64(s.add(o));
             let xr1 = vld1q_f64(s.add(o + 2));
@@ -451,8 +479,8 @@ unsafe fn fma7_neon(
         o += 4;
     }
     while o < m {
-        let mut cr = 0.0f64;
-        let mut ci = 0.0f64;
+        let mut cr = if overwrite { 0.0f64 } else { *ap.add(o) };
+        let mut ci = if overwrite { 0.0f64 } else { *ap.add(m + o) };
         for &(s, r) in srcs {
             let (xr, xi) = (*s.add(o), *s.add(m + o));
             let (yr, yi) = (*r.add(o), *r.add(m + o));
@@ -1386,6 +1414,126 @@ mod simd {
         }
         for j in chunks * 2..h {
             quad_scalar(re, im, j, h, wa_re[j], wa_im[j], w0_re[j], w0_im[j], isign);
+        }
+    }
+
+    /// The whole M=128 DIT stage pipeline in one NEON function: r4 h=1 (vld4 pairs),
+    /// r4 h=4 (twiddles hoisted across the 8 blocks), r4 h=16, r2 h=64 — static trip
+    /// counts, no per-stage dispatch, bit-identical arithmetic to the generic path.
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stages128_neon(
+        re: &mut [f64],
+        im: &mut [f64],
+        isign: f64,
+        wa4_re: &[f64],
+        wa4_im: &[f64],
+        w04_re: &[f64],
+        w04_im: &[f64],
+        wa16_re: &[f64],
+        wa16_im: &[f64],
+        w016_re: &[f64],
+        w016_im: &[f64],
+        t_wr: &[f64],
+        t_wi: &[f64],
+    ) {
+        use std::arch::aarch64::*;
+        let rp = re.as_mut_ptr();
+        let ip = im.as_mut_ptr();
+        let sign = vdupq_n_f64(isign);
+        let nsign = vdupq_n_f64(-isign);
+        // ---- stage h=1 (radix-4, twiddle-free): 16 vld4 pair passes ----
+        neon4_h1(re, im, 128, isign);
+        // ---- radix-4 butterfly body on two j-lanes at (o0..o3) ----
+        macro_rules! bf4 {
+            ($o0:expr, $o1:expr, $o2:expr, $o3:expr, $war:expr, $wai:expr, $w0r:expr, $w0i:expr) => {{
+                let ar = vld1q_f64(rp.add($o0));
+                let ai = vld1q_f64(ip.add($o0));
+                let br = vld1q_f64(rp.add($o1));
+                let bi = vld1q_f64(ip.add($o1));
+                let cr = vld1q_f64(rp.add($o2));
+                let ci = vld1q_f64(ip.add($o2));
+                let dr = vld1q_f64(rp.add($o3));
+                let di = vld1q_f64(ip.add($o3));
+                let wbr = vfmsq_f64(vmulq_f64(br, $war), bi, $wai);
+                let wbi = vfmaq_f64(vmulq_f64(br, $wai), bi, $war);
+                let wdr = vfmsq_f64(vmulq_f64(dr, $war), di, $wai);
+                let wdi = vfmaq_f64(vmulq_f64(dr, $wai), di, $war);
+                let apr = vaddq_f64(ar, wbr);
+                let api = vaddq_f64(ai, wbi);
+                let bpr = vsubq_f64(ar, wbr);
+                let bpi = vsubq_f64(ai, wbi);
+                let cpr = vaddq_f64(cr, wdr);
+                let cpi = vaddq_f64(ci, wdi);
+                let dpr = vsubq_f64(cr, wdr);
+                let dpi = vsubq_f64(ci, wdi);
+                let er = vfmsq_f64(vmulq_f64(cpr, $w0r), cpi, $w0i);
+                let ei = vfmaq_f64(vmulq_f64(cpr, $w0i), cpi, $w0r);
+                let gr = vfmsq_f64(vmulq_f64(dpr, $w0r), dpi, $w0i);
+                let gi = vfmaq_f64(vmulq_f64(dpr, $w0i), dpi, $w0r);
+                let fr = vmulq_f64(sign, gi);
+                let fi = vmulq_f64(nsign, gr);
+                vst1q_f64(rp.add($o0), vaddq_f64(apr, er));
+                vst1q_f64(ip.add($o0), vaddq_f64(api, ei));
+                vst1q_f64(rp.add($o2), vsubq_f64(apr, er));
+                vst1q_f64(ip.add($o2), vsubq_f64(api, ei));
+                vst1q_f64(rp.add($o1), vaddq_f64(bpr, fr));
+                vst1q_f64(ip.add($o1), vaddq_f64(bpi, fi));
+                vst1q_f64(rp.add($o3), vsubq_f64(bpr, fr));
+                vst1q_f64(ip.add($o3), vsubq_f64(bpi, fi));
+            }};
+        }
+        // ---- stage h=4: 2 j-chunks × 8 blocks, twiddles hoisted across blocks ----
+        {
+            let war0 = vld1q_f64(wa4_re.as_ptr());
+            let wai0 = vld1q_f64(wa4_im.as_ptr());
+            let w0r0 = vld1q_f64(w04_re.as_ptr());
+            let w0i0 = vld1q_f64(w04_im.as_ptr());
+            let war1 = vld1q_f64(wa4_re.as_ptr().add(2));
+            let wai1 = vld1q_f64(wa4_im.as_ptr().add(2));
+            let w0r1 = vld1q_f64(w04_re.as_ptr().add(2));
+            let w0i1 = vld1q_f64(w04_im.as_ptr().add(2));
+            let mut base = 0usize;
+            while base < 128 {
+                bf4!(base, base + 4, base + 8, base + 12, war0, wai0, w0r0, w0i0);
+                bf4!(base + 2, base + 6, base + 10, base + 14, war1, wai1, w0r1, w0i1);
+                base += 16;
+            }
+        }
+        // ---- stage h=16: 8 j-chunks × 2 blocks ----
+        {
+            let mut o = 0usize;
+            while o < 16 {
+                let war = vld1q_f64(wa16_re.as_ptr().add(o));
+                let wai = vld1q_f64(wa16_im.as_ptr().add(o));
+                let w0r = vld1q_f64(w016_re.as_ptr().add(o));
+                let w0i = vld1q_f64(w016_im.as_ptr().add(o));
+                bf4!(o, o + 16, o + 32, o + 48, war, wai, w0r, w0i);
+                bf4!(64 + o, 64 + o + 16, 64 + o + 32, 64 + o + 48, war, wai, w0r, w0i);
+                o += 2;
+            }
+        }
+        // ---- trailing r2 stage h=64 ----
+        {
+            let mut o = 0usize;
+            while o < 64 {
+                let wr = vld1q_f64(t_wr.as_ptr().add(o));
+                let wi = vld1q_f64(t_wi.as_ptr().add(o));
+                let ar = vld1q_f64(rp.add(o));
+                let ai = vld1q_f64(ip.add(o));
+                let br = vld1q_f64(rp.add(o + 64));
+                let bi = vld1q_f64(ip.add(o + 64));
+                // NB: mul+add (NOT fused) — matches the scalar r2 path the generic
+                // pipeline uses on aarch64, so results stay bit-identical.
+                let tr = vsubq_f64(vmulq_f64(br, wr), vmulq_f64(bi, wi));
+                let ti = vaddq_f64(vmulq_f64(br, wi), vmulq_f64(bi, wr));
+                vst1q_f64(rp.add(o), vaddq_f64(ar, tr));
+                vst1q_f64(ip.add(o), vaddq_f64(ai, ti));
+                vst1q_f64(rp.add(o + 64), vsubq_f64(ar, tr));
+                vst1q_f64(ip.add(o + 64), vsubq_f64(ai, ti));
+                o += 2;
+            }
         }
     }
 
