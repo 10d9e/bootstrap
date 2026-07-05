@@ -6391,7 +6391,7 @@ pub unsafe fn fwd_ext_a128(ext: *const f64, p1_e: usize, p1_o: usize, p2_e: usiz
 /// c_off ∈ {0, 256}; rows 7·7×256 f64; accs 7×256 f64; +simd128.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, rows: *const f64, accs: *mut f64) {
+pub unsafe fn fwd7_mac128(ext: *const f64, p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, rows: *const f64, accs: *mut f64) {
     let s2v = f64x2_splat(0.7071067811865476f64);
     // digits = round(frac(p1 − p2)·B): the caller swaps p1/p2 for the r ≥ N
     // sign (round(−x) = −round(x), bit-exact), so B is a plain constant.
@@ -6412,10 +6412,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     let mut nim6_buf = [0.0f64; 128];
     // ---- component 0: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[0].add(p1_e);
-    let rot_o = exts[0].add(p1_o);
-    let c_e = exts[0].add(p2_e);
-    let c_o = exts[0].add(p2_o);
+    let rot_e = ext.add(p1_e + 0);
+    let rot_o = ext.add(p1_o + 0);
+    let c_e = ext.add(p2_e + 0);
+    let c_o = ext.add(p2_o + 0);
     let nre = nre0_buf.as_mut_ptr();
     let nim = nim0_buf.as_mut_ptr();
     let v1 = v128_load(rot_e.add(0) as *const v128);
@@ -8952,10 +8952,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 1: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[1].add(p1_e);
-    let rot_o = exts[1].add(p1_o);
-    let c_e = exts[1].add(p2_e);
-    let c_o = exts[1].add(p2_o);
+    let rot_e = ext.add(p1_e + 512);
+    let rot_o = ext.add(p1_o + 512);
+    let c_e = ext.add(p2_e + 512);
+    let c_o = ext.add(p2_o + 512);
     let nre = nre1_buf.as_mut_ptr();
     let nim = nim1_buf.as_mut_ptr();
     let v2404 = v128_load(rot_e.add(0) as *const v128);
@@ -11492,10 +11492,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 2: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[2].add(p1_e);
-    let rot_o = exts[2].add(p1_o);
-    let c_e = exts[2].add(p2_e);
-    let c_o = exts[2].add(p2_o);
+    let rot_e = ext.add(p1_e + 1024);
+    let rot_o = ext.add(p1_o + 1024);
+    let c_e = ext.add(p2_e + 1024);
+    let c_o = ext.add(p2_o + 1024);
     let nre = nre2_buf.as_mut_ptr();
     let nim = nim2_buf.as_mut_ptr();
     let v4807 = v128_load(rot_e.add(0) as *const v128);
@@ -14032,10 +14032,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 3: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[3].add(p1_e);
-    let rot_o = exts[3].add(p1_o);
-    let c_e = exts[3].add(p2_e);
-    let c_o = exts[3].add(p2_o);
+    let rot_e = ext.add(p1_e + 1536);
+    let rot_o = ext.add(p1_o + 1536);
+    let c_e = ext.add(p2_e + 1536);
+    let c_o = ext.add(p2_o + 1536);
     let nre = nre3_buf.as_mut_ptr();
     let nim = nim3_buf.as_mut_ptr();
     let v7210 = v128_load(rot_e.add(0) as *const v128);
@@ -16572,10 +16572,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 4: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[4].add(p1_e);
-    let rot_o = exts[4].add(p1_o);
-    let c_e = exts[4].add(p2_e);
-    let c_o = exts[4].add(p2_o);
+    let rot_e = ext.add(p1_e + 2048);
+    let rot_o = ext.add(p1_o + 2048);
+    let c_e = ext.add(p2_e + 2048);
+    let c_o = ext.add(p2_o + 2048);
     let nre = nre4_buf.as_mut_ptr();
     let nim = nim4_buf.as_mut_ptr();
     let v9613 = v128_load(rot_e.add(0) as *const v128);
@@ -19112,10 +19112,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 5: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[5].add(p1_e);
-    let rot_o = exts[5].add(p1_o);
-    let c_e = exts[5].add(p2_e);
-    let c_o = exts[5].add(p2_o);
+    let rot_e = ext.add(p1_e + 2560);
+    let rot_o = ext.add(p1_o + 2560);
+    let c_e = ext.add(p2_e + 2560);
+    let c_o = ext.add(p2_o + 2560);
     let nre = nre5_buf.as_mut_ptr();
     let nim = nim5_buf.as_mut_ptr();
     let v12016 = v128_load(rot_e.add(0) as *const v128);
@@ -21652,10 +21652,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e:
     }
     // ---- component 6: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[6].add(p1_e);
-    let rot_o = exts[6].add(p1_o);
-    let c_e = exts[6].add(p2_e);
-    let c_o = exts[6].add(p2_o);
+    let rot_e = ext.add(p1_e + 3072);
+    let rot_o = ext.add(p1_o + 3072);
+    let c_e = ext.add(p2_e + 3072);
+    let c_o = ext.add(p2_o + 3072);
     let nre = nre6_buf.as_mut_ptr();
     let nim = nim6_buf.as_mut_ptr();
     let v14419 = v128_load(rot_e.add(0) as *const v128);
@@ -59965,14 +59965,14 @@ pub unsafe fn inv_set128(spec: &[f64; 256], out: &mut [f64; 512]) {
 /// the [E|O] extension accumulators, one call per CMux.
 /// SAFETY: accs 7×256 f64; each ext 512 f64; +simd128.
 #[inline(always)]
-pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
+pub unsafe fn inv7_add128(accs: *const f64, ext: *mut f64) {
     let half_c = f64x2_splat(0.5f64);
     let s2v = f64x2_splat(0.7071067811865476f64);
     let _ = s2v;
     // ---- component 0 ----
     {
     let spec = accs.add(0);
-    let out = exts[0];
+    let out = ext.add(0);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -63440,7 +63440,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 1 ----
     {
     let spec = accs.add(256);
-    let out = exts[1];
+    let out = ext.add(512);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -66908,7 +66908,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 2 ----
     {
     let spec = accs.add(512);
-    let out = exts[2];
+    let out = ext.add(1024);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -70376,7 +70376,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 3 ----
     {
     let spec = accs.add(768);
-    let out = exts[3];
+    let out = ext.add(1536);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -73844,7 +73844,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 4 ----
     {
     let spec = accs.add(1024);
-    let out = exts[4];
+    let out = ext.add(2048);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -77312,7 +77312,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 5 ----
     {
     let spec = accs.add(1280);
-    let out = exts[5];
+    let out = ext.add(2560);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -80780,7 +80780,7 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 6 ----
     {
     let spec = accs.add(1536);
-    let out = exts[6];
+    let out = ext.add(3072);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -84251,14 +84251,14 @@ pub unsafe fn inv7_add128(accs: *const f64, exts: [*mut f64; 7]) {
 /// the [E|O] extension accumulators, one call per CMux.
 /// SAFETY: accs 7×256 f64; each ext 512 f64; +simd128.
 #[inline(always)]
-pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
+pub unsafe fn inv7_first128(accs: *const f64, ext: *mut f64) {
     let half_c = f64x2_splat(0.5f64);
     let s2v = f64x2_splat(0.7071067811865476f64);
     let _ = s2v;
     // ---- component 0 ----
     {
     let spec = accs.add(0);
-    let out = exts[0];
+    let out = ext.add(0);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -87342,7 +87342,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 1 ----
     {
     let spec = accs.add(256);
-    let out = exts[1];
+    let out = ext.add(512);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -90426,7 +90426,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 2 ----
     {
     let spec = accs.add(512);
-    let out = exts[2];
+    let out = ext.add(1024);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -93510,7 +93510,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 3 ----
     {
     let spec = accs.add(768);
-    let out = exts[3];
+    let out = ext.add(1536);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -96594,7 +96594,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 4 ----
     {
     let spec = accs.add(1024);
-    let out = exts[4];
+    let out = ext.add(2048);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -99678,7 +99678,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 5 ----
     {
     let spec = accs.add(1280);
-    let out = exts[5];
+    let out = ext.add(2560);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -102762,7 +102762,7 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
     // ---- component 6 ----
     {
     let spec = accs.add(1536);
-    let out = exts[6];
+    let out = ext.add(3072);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -106233,13 +106233,13 @@ pub unsafe fn inv7_first128(accs: *const f64, exts: [*mut f64; 7]) {
 /// convert to u16 at literal extract offsets; body = coeff-0 → b read-out.
 /// SAFETY: accs 7×256 f64; exts read-only 512 f64 each; a_out 1537 u16; +simd128.
 #[inline(always)]
-pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *mut u16) {
+pub unsafe fn inv7_last_ext128(accs: *const f64, ext: *const f64, a_out: *mut u16) {
     let s2v = f64x2_splat(0.7071067811865476f64);
     let two16 = f64x2_splat(65536.0f64);
     // ---- mask component 0: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(0);
-    let out = exts[0];
+    let out = ext.add(0);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -109707,7 +109707,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- mask component 1: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(256);
-    let out = exts[1];
+    let out = ext.add(512);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -113175,7 +113175,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- mask component 2: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(512);
-    let out = exts[2];
+    let out = ext.add(1024);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -116643,7 +116643,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- mask component 3: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(768);
-    let out = exts[3];
+    let out = ext.add(1536);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -120111,7 +120111,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- mask component 4: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(1024);
-    let out = exts[4];
+    let out = ext.add(2048);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -123579,7 +123579,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- mask component 5: pipeline → torus_u16 at extract offsets ----
     {
     let spec = accs.add(1280);
-    let out = exts[5];
+    let out = ext.add(2560);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
@@ -127047,7 +127047,7 @@ pub unsafe fn inv7_last_ext128(accs: *const f64, exts: [*const f64; 7], a_out: *
     // ---- body: coeff-0 reduction → b read-out ----
     {
     let spec = accs.add(1536);
-    let out = exts[6];
+    let out = ext.add(3072);
     let v18451 = v128_load(spec.add(0) as *const v128);
     let v18452 = v128_load(spec.add(2) as *const v128);
     let v18453 = f64x2_add(v18451, v18452);

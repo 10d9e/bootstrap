@@ -65,122 +65,81 @@ impl Glwe {
 /// f64→i64 converts, no scalar lane extracts) and the forward twist-pack consumes digits
 /// that are already f64.
 struct GlweAcc {
-    /// Per component, the negacyclic **extension buffer**: `[−acc(N) | acc(N)]`, 2N f64.
-    /// Any rotation `X^r·acc − acc` then reads a *contiguous* window `ext[N−r' .. 2N−r']`
-    /// for the rotated part (sign of the r ≥ N half folded into the kernel constant),
-    /// so digit extraction fuses into the forward FFT with literal offsets. The scored
-    /// inverse kernel maintains both copies; the native/generic paths only touch the
-    /// upper (true) copy and never read the lower one.
-    mask: Vec<Vec<f64>>,
-    body: Vec<f64>,
-    /// Cached kernel pointers (one per component's extension buffer): the generated
-    /// kernels take these arrays every CMux — deriving them once at construction
-    /// deletes fourteen Vec derefs per CMux from the timed loop. Vec buffers are
-    /// heap-stable, so the cache survives moves of `GlweAcc`.
-    kptrs: [*mut f64; 7],
+    /// All `k+1` extension buffers in ONE slab, component `c` at `[c·2N, (c+1)·2N)`.
+    /// The generated kernels take a single base pointer and reach every component
+    /// with literal offsets — no per-CMux pointer array, no per-component pointer
+    /// adds in the timed loop.
+    buf: Vec<f64>,
+    two_n: usize,
+    k: usize,
 }
 
 impl GlweAcc {
     fn trivial(k: usize, body: Vec<f64>) -> Self {
         let n = body.len();
-        #[allow(unused_mut)]
-        let mut b = vec![0.0f64; 2 * n];
-        for (j, &x) in body.iter().enumerate() {
-            b[j] = -x;
-            b[n + j] = x;
-        }
-        // Generated path: the first CMux OVERWRITES every mask component (inv_set128),
-        // so the mask never needs zero-filling there. f64 has no invalid bit patterns.
-        // Layout there is even/odd SPLIT: [E(2N/2)|O(2N/2)] with E[w] = ext_lin[2w] —
-        // rotation windows stay contiguous per parity and the pack/untwist shuffles
-        // disappear. The native/generic path keeps the linear [−acc | acc] layout.
+        let two_n = 2 * n;
         let gen_path = cfg!(target_arch = "wasm32") && k == 6 && n == 256;
+        let mut buf;
         if gen_path {
-            let mut e = vec![0.0f64; 2 * n];
-            for u in 0..n / 2 {
-                e[u] = -b[2 * u + n]; // E-lo = −acc even   (b upper half holds acc)
-                e[n / 2 + u] = b[2 * u + n]; // E-hi
-                e[n + u] = -b[2 * u + 1 + n]; // O-lo
-                e[n + n / 2 + u] = b[2 * u + 1 + n]; // O-hi
+            // Generated path: the first CMux OVERWRITES every mask component
+            // (inv_set128), so the mask region never needs zero-filling. f64 has
+            // no invalid bit patterns. Body in even/odd SPLIT layout
+            // [E-lo|E-hi|O-lo|O-hi] (see from_split_body).
+            buf = Vec::with_capacity((k + 1) * two_n);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                buf.set_len((k + 1) * two_n);
             }
-            b = e;
+            let b = &mut buf[k * two_n..];
+            for u in 0..n / 2 {
+                b[u] = -body[2 * u]; // E-lo = −acc even
+                b[n / 2 + u] = body[2 * u]; // E-hi
+                b[n + u] = -body[2 * u + 1]; // O-lo
+                b[n + n / 2 + u] = body[2 * u + 1]; // O-hi
+            }
+        } else {
+            // native/generic: linear [−acc | acc] extension per component
+            buf = vec![0.0f64; (k + 1) * two_n];
+            let b = &mut buf[k * two_n..];
+            for (j, &x) in body.iter().enumerate() {
+                b[j] = -x;
+                b[n + j] = x;
+            }
         }
-        let mask: Vec<Vec<f64>> = (0..k)
-            .map(|_| {
-                if gen_path {
-                    let mut v = Vec::with_capacity(2 * n);
-                    #[allow(clippy::uninit_vec)]
-                    unsafe {
-                        v.set_len(2 * n);
-                    }
-                    v
-                } else {
-                    vec![0.0f64; 2 * n]
-                }
-            })
-            .collect();
-        let mut acc = GlweAcc { mask, body: b, kptrs: [std::ptr::null_mut(); 7] };
-        acc.init_kptrs();
-        acc
+        GlweAcc { buf, two_n, k }
     }
-    fn init_kptrs(&mut self) {
-        for i in 0..self.mask.len().min(6) {
-            self.kptrs[i] = self.mask[i].as_mut_ptr();
-        }
-        if self.mask.len() == 6 {
-            self.kptrs[6] = self.body.as_mut_ptr();
-        }
-    }
+
     /// Wrap a body already laid out as the split [E-lo|E-hi|O-lo|O-hi] extension
     /// (generated path only: mask components stay uninitialized — the first CMux
     /// overwrites them, see `trivial`).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn from_split_body(k: usize, body: Vec<f64>) -> Self {
         let two_n = body.len();
-        let mask = (0..k)
-            .map(|_| {
-                let mut v = Vec::with_capacity(two_n);
-                #[allow(clippy::uninit_vec)]
-                unsafe {
-                    v.set_len(two_n);
-                }
-                v
-            })
-            .collect();
-        let mut acc = GlweAcc { mask, body, kptrs: [std::ptr::null_mut(); 7] };
-        acc.init_kptrs();
-        acc
+        let mut buf = Vec::with_capacity((k + 1) * two_n);
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            buf.set_len((k + 1) * two_n);
+        }
+        buf[k * two_n..].copy_from_slice(&body);
+        GlweAcc { buf, two_n, k }
     }
 
-    /// The true accumulator polynomial (upper copy).
+    /// The true accumulator polynomial (upper copy; native/generic linear layout).
     fn comp(&self, i: usize) -> &[f64] {
-        let e = self.ext(i);
-        &e[e.len() / 2..]
+        let n = self.two_n / 2;
+        &self.buf[i * self.two_n + n..(i + 1) * self.two_n]
     }
     fn comp_mut(&mut self, i: usize) -> &mut [f64] {
-        let e = if i < self.mask.len() {
-            &mut self.mask[i]
-        } else {
-            &mut self.body
-        };
-        let n = e.len() / 2;
-        &mut e[n..]
+        let n = self.two_n / 2;
+        &mut self.buf[i * self.two_n + n..(i + 1) * self.two_n]
     }
-    /// The full `[−acc | acc]` extension buffer.
+    /// The full `[−acc | acc]` (or split [E|O]) extension buffer of component `i`.
     fn ext(&self, i: usize) -> &[f64] {
-        if i < self.mask.len() {
-            &self.mask[i]
-        } else {
-            &self.body
-        }
+        &self.buf[i * self.two_n..(i + 1) * self.two_n]
     }
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn ext_mut(&mut self, i: usize) -> &mut [f64] {
-        if i < self.mask.len() {
-            &mut self.mask[i]
-        } else {
-            &mut self.body
-        }
+        &mut self.buf[i * self.two_n..(i + 1) * self.two_n]
     }
 }
 
@@ -621,28 +580,20 @@ fn cmux_assign(
                         ws.acc.as_mut_ptr(),
                     );
                 }
-                // SAFETY: shapes fixed above; the 7 ext components are disjoint.
+                // SAFETY: shapes fixed above; the 7 ext components are disjoint
+                // regions of the one slab.
                 unsafe {
-                    fft_gen::inv7_first128(ws.acc.as_ptr(), acc.kptrs);
+                    fft_gen::inv7_first128(ws.acc.as_ptr(), acc.buf.as_mut_ptr());
                 }
                 return;
             } else {
                 // Whole forward half in one kernel: 7 digit-extracting FFTs + the 7×7
                 // MAC, spectra never leaving registers (no specs buffer round-trip).
-                let exts: [*const f64; 7] = [
-                    acc.kptrs[0],
-                    acc.kptrs[1],
-                    acc.kptrs[2],
-                    acc.kptrs[3],
-                    acc.kptrs[4],
-                    acc.kptrs[5],
-                    acc.kptrs[6],
-                ];
-                // SAFETY: exts are 512 f64 each; windows in-bounds; rows 49×256;
+                // SAFETY: the ext slab is 7×512 f64; windows in-bounds; rows 49×256;
                 // acc 7×256 (shapes fixed above).
                 unsafe {
                     fft_gen::fwd7_mac128(
-                        exts,
+                        acc.buf.as_ptr(),
                         p1e,
                         p1o,
                         p2e,
@@ -652,20 +603,16 @@ fn cmux_assign(
                     );
                 }
             }
-            let exts: [*mut f64; 7] = acc.kptrs;
-            // SAFETY: shapes fixed above; the 7 ext components are disjoint.
+            // SAFETY: shapes fixed above; components are disjoint slab regions.
             unsafe {
                 if last {
                     // Fused inverse + sample-extract: the mask untwist values convert
                     // straight to u16 at the extract offsets — the final ext stores,
                     // their reloads and the reversal shuffles all disappear.
-                    let cexts: [*const f64; 7] = [
-                        exts[0], exts[1], exts[2], exts[3], exts[4], exts[5], exts[6],
-                    ];
-                    fft_gen::inv7_last_ext128(ws.acc.as_ptr(), cexts, ws.ext_out.as_mut_ptr());
+                    fft_gen::inv7_last_ext128(ws.acc.as_ptr(), acc.buf.as_ptr(), ws.ext_out.as_mut_ptr());
                     ws.ext_done = true;
                 } else {
-                    fft_gen::inv7_add128(ws.acc.as_ptr(), exts);
+                    fft_gen::inv7_add128(ws.acc.as_ptr(), acc.buf.as_mut_ptr());
                 }
             }
             return;
@@ -1284,18 +1231,7 @@ mod native_mt {
                     unsafe {
                         let colbase = ((t * shared.n_lwe + i) * 7) * shared.m2;
                         let colbase6 = ((6 * shared.n_lwe + i) * 7) * shared.m2;
-                        // prefetch burst into L2: next step's column slab(s) — one
-                        // full step of lead time for the DRAM fetch.
                         let sl = 7 * shared.m2;
-                        if let Some(&(niu, _)) = nz.get(si + 1) {
-                            let ni = niu as usize;
-                            let nb = ((t * shared.n_lwe + ni) * 7) * shared.m2;
-                            prefetch_burst(&bsk_cols[nb..nb + sl]);
-                            if (si + 1) % 6 == t {
-                                let nb6 = ((6 * shared.n_lwe + ni) * 7) * shared.m2;
-                                prefetch_burst(&bsk_cols[nb6..nb6 + sl]);
-                            }
-                        }
                         // ---- produce my static spectrum (comp t) ----
                         // slot reuse gate: 5 non-writer readers sign each publication off
                         pt!(0, while shared.consumed[par][t].load(Ordering::Acquire) < 5 * prior {
@@ -1335,6 +1271,28 @@ mod native_mt {
                                 my_fft.forward_digits_into(&digits, spec6);
                             });
                             shared.spec_gen[par][6].store(step, Ordering::Release);
+                        }
+                        // ---- touch-prefetch next step's slab(s) while the other
+                        // spectra land (fills THIS core's L2 during otherwise idle
+                        // spin time; unlike prfm hints, loads cannot be dropped) ----
+                        if let Some(&(niu, _)) = nz.get(si + 1) {
+                            let ni = niu as usize;
+                            let mut sink = 0.0f64;
+                            let nb = ((t * shared.n_lwe + ni) * 7) * shared.m2;
+                            let mut o = 0usize;
+                            while o < sl {
+                                sink += *bsk_cols.get_unchecked(nb + o);
+                                o += 16;
+                            }
+                            if (si + 1) % 6 == t {
+                                let nb6 = ((6 * shared.n_lwe + ni) * 7) * shared.m2;
+                                let mut o = 0usize;
+                                while o < sl {
+                                    sink += *bsk_cols.get_unchecked(nb6 + o);
+                                    o += 16;
+                                }
+                            }
+                            std::hint::black_box(sink);
                         }
                         // ---- consume all 7 spectra into my output column(s) ----
                         let my_cols: &[usize] = if own6 { &[6, 0] } else { &[0] };
