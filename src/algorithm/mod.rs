@@ -73,6 +73,11 @@ struct GlweAcc {
     /// upper (true) copy and never read the lower one.
     mask: Vec<Vec<f64>>,
     body: Vec<f64>,
+    /// Cached kernel pointers (one per component's extension buffer): the generated
+    /// kernels take these arrays every CMux — deriving them once at construction
+    /// deletes fourteen Vec derefs per CMux from the timed loop. Vec buffers are
+    /// heap-stable, so the cache survives moves of `GlweAcc`.
+    kptrs: [*mut f64; 7],
 }
 
 impl GlweAcc {
@@ -100,7 +105,7 @@ impl GlweAcc {
             }
             b = e;
         }
-        let mask = (0..k)
+        let mask: Vec<Vec<f64>> = (0..k)
             .map(|_| {
                 if gen_path {
                     let mut v = Vec::with_capacity(2 * n);
@@ -114,7 +119,17 @@ impl GlweAcc {
                 }
             })
             .collect();
-        GlweAcc { mask, body: b }
+        let mut acc = GlweAcc { mask, body: b, kptrs: [std::ptr::null_mut(); 7] };
+        acc.init_kptrs();
+        acc
+    }
+    fn init_kptrs(&mut self) {
+        for i in 0..self.mask.len().min(6) {
+            self.kptrs[i] = self.mask[i].as_mut_ptr();
+        }
+        if self.mask.len() == 6 {
+            self.kptrs[6] = self.body.as_mut_ptr();
+        }
     }
     /// Wrap a body already laid out as the split [E-lo|E-hi|O-lo|O-hi] extension
     /// (generated path only: mask components stay uninitialized — the first CMux
@@ -132,7 +147,9 @@ impl GlweAcc {
                 v
             })
             .collect();
-        GlweAcc { mask, body }
+        let mut acc = GlweAcc { mask, body, kptrs: [std::ptr::null_mut(); 7] };
+        acc.init_kptrs();
+        acc
     }
 
     /// The true accumulator polynomial (upper copy).
@@ -266,6 +283,10 @@ fn mod_switch(x: u64, log2_2n: u32) -> usize {
 pub struct ServerKey {
     params: Params,
     fft: NegacyclicFft,
+    /// Rotation-window offset table for the generated CMux kernels: entry r holds
+    /// (p1e, p1o, p2e, p2o) — built untimed in keygen, so the per-CMux parity/sign
+    /// window arithmetic leaves the timed path.
+    rot_tab: Vec<[u16; 4]>,
     #[cfg(not(target_arch = "wasm32"))]
     fft_pool: FftPool,
     bsk: Vec<GgswFourier>,
@@ -366,6 +387,26 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         ksk_a.extend_from_slice(&b_block);
     }
 
+    let rot_tab = (0..2 * n)
+        .map(|r| {
+            if r == 0 {
+                return [0u16; 4];
+            }
+            let (w_off, negated) = if r < n { (n - r, false) } else { (2 * n - r, true) };
+            let (rot_e_off, rot_o_off) = if w_off % 2 == 0 {
+                (w_off / 2, n + w_off / 2)
+            } else {
+                (n + w_off / 2, w_off / 2 + 1)
+            };
+            let (p1e, p1o, p2e, p2o) = if negated {
+                (0, n, rot_e_off, rot_o_off)
+            } else {
+                (rot_e_off, rot_o_off, n / 2, n + n / 2)
+            };
+            [p1e as u16, p1o as u16, p2e as u16, p2o as u16]
+        })
+        .collect();
+
     ServerKey {
         params,
         #[cfg(not(target_arch = "wasm32"))]
@@ -373,6 +414,7 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         fft,
         bsk,
         ksk_a,
+        rot_tab,
     }
 }
 
@@ -452,9 +494,15 @@ fn ggsw_encrypt_scalar(
     let kp1 = p.k + 1;
     let zero = vec![0u64; n];
     let m2 = 2 * fft.spectrum_len();
-    let mut rows = Vec::with_capacity(kp1 * p.pbs_l * kp1 * m2);
+    // Layout: [output-component][digit-row] (transposed) — each MAC output column's
+    // spectra are CONTIGUOUS, so the native threaded workers stream one sequential
+    // 14KB block per CMux instead of seven strided 2KB chunks (prefetch-friendly).
+    // The wasm kernels address by literal offsets either way: same instruction
+    // count, bit-identical products — zero gas impact.
+    let l = p.pbs_l;
+    let mut specs: Vec<Vec<f64>> = Vec::with_capacity(kp1 * l * kp1);
     for i in 0..kp1 {
-        for j in 0..p.pbs_l {
+        for j in 0..l {
             let mut g = glwe_encrypt(p, fft, glwe_key, &zero, rng);
             let weight = 1u64 << (64 - (j as u32 + 1) * p.pbs_baselog);
             g.comp_mut(i)[0] = g.comp_mut(i)[0].wrapping_add(mu.wrapping_mul(weight));
@@ -462,8 +510,14 @@ fn ggsw_encrypt_scalar(
                 // Torus-scale (×2^-64) row spectra: the accumulator lives at torus scale,
                 // so digit extraction needs no ·2^-64 — a power-of-two rescale is
                 // FP-exact, every downstream rounding is bit-identical.
-                rows.extend(fft.forward_torus(g.comp(c)).iter().map(|&x| x * 5.421010862427522e-20));
+                specs.push(fft.forward_torus(g.comp(c)).iter().map(|&x| x * 5.421010862427522e-20).collect());
             }
+        }
+    }
+    let mut rows = Vec::with_capacity(kp1 * l * kp1 * m2);
+    for oc in 0..kp1 {
+        for ij in 0..kp1 * l {
+            rows.extend_from_slice(&specs[ij * kp1 + oc]);
         }
     }
     GgswFourier { rows }
@@ -481,12 +535,14 @@ fn ggsw_encrypt_scalar(
 /// `rotated` / `diff` temporaries never materialize. On the way out, the inverse FFT
 /// accumulates directly into `acc` (see `inverse_add_into`), eliminating the `prod`
 /// buffer and its read-modify-write pass.
+#[allow(clippy::too_many_arguments)]
 fn cmux_assign(
     p: &Params,
     fft: &NegacyclicFft,
     ggsw: &GgswFourier,
     acc: &mut GlweAcc,
     r: usize,
+    rot: &[u16; 4],
     ws: &mut FftWs,
     first: bool,
     last: bool,
@@ -507,21 +563,14 @@ fn cmux_assign(
             // even/odd source arrays; the c window is the hi copy (or lo copy for the
             // negated half, which also flips the digit sign — both fold into c_half
             // and the sign-carrying base constant).
-            let (w_off, negated) = if r < 256 { (256 - r, false) } else { (512 - r, true) };
-            let (rot_e_off, rot_o_off) = if w_off % 2 == 0 {
-                (w_off / 2, 256 + w_off / 2)
-            } else {
-                (256 + w_off / 2, w_off / 2 + 1)
-            };
-            // p1 − p2 = the (possibly negated) rotated diff: pos reads rot − acc;
-            // neg reads (−acc) − rot = −(rot + acc) from the mirror — the digit sign
-            // rides the operand order (round(−x) = −round(x)), so the kernels' B is
-            // a compile-time constant.
-            let (p1e, p1o, p2e, p2o) = if negated {
-                (0, 256, rot_e_off, rot_o_off)
-            } else {
-                (rot_e_off, rot_o_off, 128, 384)
-            };
+            // Window offsets come from the keygen-built table (p1 − p2 = the possibly
+            // negated rotated diff; the digit sign rides the operand order).
+            let (p1e, p1o, p2e, p2o) = (
+                rot[0] as usize,
+                rot[1] as usize,
+                rot[2] as usize,
+                rot[3] as usize,
+            );
             let run = |i: usize, acc: &GlweAcc, ws: &mut FftWs| {
                 let e = acc.ext(i);
                 // SAFETY: e is 512 f64; both windows stay within [0,512); spec slot i
@@ -545,31 +594,22 @@ fn cmux_assign(
                         ws.acc.as_mut_ptr(),
                     );
                 }
-                let exts: [*mut f64; 7] = [
-                    acc.ext_mut(0).as_mut_ptr(),
-                    acc.ext_mut(1).as_mut_ptr(),
-                    acc.ext_mut(2).as_mut_ptr(),
-                    acc.ext_mut(3).as_mut_ptr(),
-                    acc.ext_mut(4).as_mut_ptr(),
-                    acc.ext_mut(5).as_mut_ptr(),
-                    acc.ext_mut(6).as_mut_ptr(),
-                ];
                 // SAFETY: shapes fixed above; the 7 ext components are disjoint.
                 unsafe {
-                    fft_gen::inv7_first128(ws.acc.as_ptr(), exts);
+                    fft_gen::inv7_first128(ws.acc.as_ptr(), acc.kptrs);
                 }
                 return;
             } else {
                 // Whole forward half in one kernel: 7 digit-extracting FFTs + the 7×7
                 // MAC, spectra never leaving registers (no specs buffer round-trip).
                 let exts: [*const f64; 7] = [
-                    acc.ext(0).as_ptr(),
-                    acc.ext(1).as_ptr(),
-                    acc.ext(2).as_ptr(),
-                    acc.ext(3).as_ptr(),
-                    acc.ext(4).as_ptr(),
-                    acc.ext(5).as_ptr(),
-                    acc.ext(6).as_ptr(),
+                    acc.kptrs[0],
+                    acc.kptrs[1],
+                    acc.kptrs[2],
+                    acc.kptrs[3],
+                    acc.kptrs[4],
+                    acc.kptrs[5],
+                    acc.kptrs[6],
                 ];
                 // SAFETY: exts are 512 f64 each; windows in-bounds; rows 49×256;
                 // acc 7×256 (shapes fixed above).
@@ -585,15 +625,7 @@ fn cmux_assign(
                     );
                 }
             }
-            let exts: [*mut f64; 7] = [
-                acc.ext_mut(0).as_mut_ptr(),
-                acc.ext_mut(1).as_mut_ptr(),
-                acc.ext_mut(2).as_mut_ptr(),
-                acc.ext_mut(3).as_mut_ptr(),
-                acc.ext_mut(4).as_mut_ptr(),
-                acc.ext_mut(5).as_mut_ptr(),
-                acc.ext_mut(6).as_mut_ptr(),
-            ];
+            let exts: [*mut f64; 7] = acc.kptrs;
             // SAFETY: shapes fixed above; the 7 ext components are disjoint.
             unsafe {
                 if last {
@@ -613,7 +645,7 @@ fn cmux_assign(
         }
     }
 
-    let _ = last; // generic path only maintains the upper copy anyway
+    let _ = (last, rot); // generic path: table unused, upper copy only
     let base = 1u64 << baselog;
     let mask = base - 1;
     let half = (base >> 1) as i64;
@@ -640,12 +672,12 @@ fn cmux_assign(
         }
         for j in 0..l {
             fft.forward_digits_into(&ws.digits[j], &mut ws.spec);
-            let row = (i * l + j) * kp1 * m2;
             for oc in 0..kp1 {
+                let row = (oc * kp1 * l + i * l + j) * m2;
                 fma(
                     &mut ws.acc[oc * m2..(oc + 1) * m2],
                     &ws.spec,
-                    &ggsw.rows[row + oc * m2..row + (oc + 1) * m2],
+                    &ggsw.rows[row..row + m2],
                 );
             }
         }
@@ -1013,13 +1045,20 @@ fn build_split_body(p: &Params, lut: &Lut, b_tilde: usize) -> Vec<f64> {
         let m = (s_red / box_size) % p_eff;
         let v = sgn * ((lut.values[m].wrapping_mul(delta) as i64) as f64) * 5.421010862427522e-20;
         let run_end = (j + (box_size - (s_red % box_size))).min(n);
-        // split fill: even j → E at h + j/2, odd j → O at n + h + j/2; mirrors at −h.
-        let mut jj = j;
-        while jj < run_end {
-            let (base, u) = if jj % 2 == 0 { (h, jj / 2) } else { (n + h, jj / 2) };
-            e[base + u] = v;
-            e[base - h + u] = -v;
-            jj += 1;
+        // split fill by parity half-loops (no per-element branch): even j → E at
+        // h + j/2, odd j → O at n + h + j/2; mirrors at −h.
+        let nv = -v;
+        let mut je = j + (j & 1); // first even ≥ j
+        while je < run_end {
+            e[h + je / 2] = v;
+            e[je / 2] = nv;
+            je += 2;
+        }
+        let mut jo = j | 1; // first odd ≥ j
+        while jo < run_end {
+            e[n + h + jo / 2] = v;
+            e[n + jo / 2] = nv;
+            jo += 2;
         }
         j = run_end;
     }
@@ -1067,94 +1106,177 @@ mod native_mt {
     struct Shared {
         acc_comps: [*mut f64; 7],
         comp_len: usize,
-        specs: *mut f64,  // 7 × 2M
+        specs: *mut f64, // 2 parities × 7 slots × 2M (double-buffered)
         m2: usize,
+        /// spec_gen[par][slot] = executed-step number whose spectrum is published
+        spec_gen: [[AtomicUsize; 7]; 2],
+        /// consumed[par][slot] = total consumption count (6 per publication)
+        consumed: [[AtomicUsize; 7]; 2],
+        /// fused tail: extracted a16 (kN) and per-worker key-switch partials
+        a16: *mut u16,
+        ab_partials: *mut u16, // 6 × (n8 + 1)
+        n8: usize,
+        ks_l: usize,
+        n_lwe: usize,
     }
     unsafe impl Sync for Shared {}
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn blind_rotate(
+    pub(super) fn rotate_extract_ks(
         p: &Params,
         fft: &NegacyclicFft,
         pool: &FftPool,
         bsk: &[GgswFourier],
+        ksk_a: &[u16],
         rots: &[u16],
         acc: &mut GlweAcc,
         specs: &mut [f64],
         base_f: f64,
-    ) {
+    ) -> Lwe {
         let kp1 = p.k + 1;
         debug_assert_eq!(kp1, 7);
         let m2 = 2 * fft.spectrum_len();
         let comp_len = p.poly;
         let mut comps: Vec<*mut f64> = (0..kp1).map(|i| acc.comp_mut(i).as_mut_ptr()).collect();
+        const Z: AtomicUsize = AtomicUsize::new(0);
+        let kn = p.k * p.poly;
+        let n8 = (p.n + 7) / 8 * 8;
+        let mut a16 = vec![0u16; kn];
+        let mut ab_partials = vec![0u16; 6 * (n8 + 1)];
         let shared = Shared {
             acc_comps: [comps[0], comps[1], comps[2], comps[3], comps[4], comps[5], comps[6]],
             comp_len,
             specs: specs.as_mut_ptr(),
             m2,
+            spec_gen: [[Z; 7], [Z; 7]],
+            consumed: [[Z; 7], [Z; 7]],
+            a16: a16.as_mut_ptr(),
+            ab_partials: ab_partials.as_mut_ptr(),
+            n8,
+            ks_l: p.ks_l,
+            n_lwe: p.n,
         };
         comps.clear();
-        let bar_a = SpinBarrier::new(6);
-        let bar_b = SpinBarrier::new(6);
+
         let _ = fft;
         std::thread::scope(|scope| {
             let pool = &*pool;
             let shared = &shared;
-            let bar_a = &bar_a;
-            let bar_b = &bar_b;
+
             let worker = move |t: usize| {
                 // per-worker scratch
                 let mut digits = vec![0.0f64; shared.comp_len];
                 let my_fft = &pool.0[t];
                 let mut acc_col = vec![0.0f64; shared.m2];
+                // Pipelined dataflow: no phase barriers. A worker publishes its
+                // spectrum with a Release store of the step number, consumes the
+                // other six as they become ready (usually without spinning), and a
+                // writer re-uses a (double-buffered) slot only after all six readers
+                // of its previous publication have signed off — the compute overlaps
+                // the DRAM-bound bootstrap-key streams instead of alternating.
                 let mut first = true;
+                let mut step = 0usize;
                 for (i, &r16) in rots.iter().enumerate() {
                     let r = r16 as usize;
                     if r == 0 {
                         continue;
                     }
+                    step += 1;
+                    let par = step & 1;
                     let rows = &bsk[i].rows;
                     let my_comps: &[usize] = if t == 0 { &[0, 6] } else { std::slice::from_ref(&COMPS[t]) };
-                    // ---- phase A: my component(s) -> spec slot(s) ----
                     unsafe {
+                        // ---- produce my spectrum slot(s) for this step ----
                         for &c in my_comps {
+                            // slot reuse gate: 6 consumers × (times written before)
+                            let prior = (step + 1) / 2 - 1; // times this parity slot was written before
+                            // 5 non-writer readers sign each publication off
+                            while shared.consumed[par][c].load(Ordering::Acquire) < 5 * prior {
+                                std::hint::spin_loop();
+                            }
                             let comp = std::slice::from_raw_parts(shared.acc_comps[c], shared.comp_len);
                             let spec_t = std::slice::from_raw_parts_mut(
-                                shared.specs.add(c * shared.m2),
+                                shared.specs.add((par * 7 + c) * shared.m2),
                                 shared.m2,
                             );
                             if first && c < 6 {
-                                // masks are all-zero on the first CMux
                                 spec_t.iter_mut().for_each(|x| *x = 0.0);
                             } else {
                                 decompose_rot_diff(comp, r, base_f, &mut digits);
                                 my_fft.forward_digits_into(&digits, spec_t);
                             }
+                            shared.spec_gen[par][c].store(step, Ordering::Release);
                         }
-                    }
-                    bar_a.wait();
-                    // ---- phase B: output column(s) across all 7 spectra ----
-                    unsafe {
+                        // ---- consume all 7 spectra into my output column(s) ----
                         for &c in my_comps {
                             acc_col.iter_mut().for_each(|x| *x = 0.0);
-                            for src in 0..7usize {
+                            for k in 0..7usize {
+                                let src = (t + k) % 7; // own slot first, spread the rest
                                 if first && src < 6 {
                                     continue;
                                 }
+                                while shared.spec_gen[par][src].load(Ordering::Acquire) != step {
+                                    std::hint::spin_loop();
+                                }
                                 let spec = std::slice::from_raw_parts(
-                                    shared.specs.add(src * shared.m2),
+                                    shared.specs.add((par * 7 + src) * shared.m2),
                                     shared.m2,
                                 );
-                                let row = (src * 7 + c) * shared.m2;
+                                let row = (c * 7 + src) * shared.m2;
                                 fma(&mut acc_col, spec, &rows[row..row + shared.m2]);
                             }
                             let comp = std::slice::from_raw_parts_mut(shared.acc_comps[c], shared.comp_len);
                             my_fft.inverse_add_into(&acc_col, comp);
                         }
+                        // sign off consumption (once per slot read; own slots included
+                        // via the same counters read by the other six workers)
+                        for src in 0..7usize {
+                            if t == 0 && (src == 0 || src == 6) {
+                                continue; // writer does not count itself
+                            }
+                            if t != 0 && src == COMPS[t] {
+                                continue;
+                            }
+                            shared.consumed[par][src].fetch_add(1, Ordering::Release);
+                        }
                     }
                     first = false;
-                    bar_b.wait();
+                }
+                // ---- fused tail: extract my component, key-switch my 16 blocks ----
+                unsafe {
+                    let n = shared.comp_len;
+                    let m = std::slice::from_raw_parts(shared.acc_comps[COMPS[t]], n);
+                    let a = std::slice::from_raw_parts_mut(shared.a16.add(COMPS[t] * n), n);
+                    a[0] = torus_u16(m[0]);
+                    for j in 1..n {
+                        a[j] = torus_u16(-m[n - j]);
+                    }
+                    // key-switch coords [256t, 256(t+1)) — exactly my own extract range
+                    let n8 = shared.n8;
+                    let ab = std::slice::from_raw_parts_mut(
+                        shared.ab_partials.add(t * (n8 + 1)),
+                        n8 + 1,
+                    );
+                    let cpb = 16usize;
+                    let bstride = cpb * shared.ks_l * n8 + cpb * shared.ks_l;
+                    let mut b_par = 0u16;
+                    for (jj, &aj) in a.iter().enumerate() {
+                        let j = COMPS[t] * n + jj;
+                        let v = aj.wrapping_add(GKOFF16);
+                        for lev in 0..shared.ks_l {
+                            let (sh, mask_, center, _) = KS_SCHED[lev];
+                            let d = (((v >> (sh - 48)) & mask_ as u16) as i32) - center as i32;
+                            if d == 0 {
+                                continue;
+                            }
+                            let (g, c) = (j / cpb, j % cpb);
+                            let boff = g * bstride + cpb * shared.ks_l * n8 + 8 * ((c / 8) * shared.ks_l + lev) + c % 8;
+                            b_par = b_par.wrapping_sub((d as u16).wrapping_mul(ksk_a[boff]));
+                            let off = g * bstride + (c * shared.ks_l + lev) * n8;
+                            ks_row_mac16(&mut ab[..n8], &ksk_a[off..off + n8], d as u16);
+                        }
+                    }
+                    ab[n8] = b_par;
                 }
             };
             // 6 workers on the 6 P-cores (M-series): worker 0 owns components 0 and 6
@@ -1165,6 +1287,21 @@ mod native_mt {
             }
             worker(0);
         });
+        // body read-out + partial reduction + widen (serial, ~10 us)
+        let b16_body = torus_u16(acc.comp(p.k)[0]);
+        let mut ab = vec![0u16; n8 + 1];
+        for w in 0..6usize {
+            let part = &ab_partials[w * (n8 + 1)..(w + 1) * (n8 + 1)];
+            for (dst, &x) in ab.iter_mut().zip(part) {
+                *dst = dst.wrapping_add(x);
+            }
+        }
+        let b = ((b16_body.wrapping_add(ab[n8]) as u64) << 48) as u64;
+        let mut a = vec![0u64; p.n];
+        for (dst, &x) in a.iter_mut().zip(&ab[..p.n]) {
+            *dst = (x as u64) << 48;
+        }
+        Lwe { a, b }
     }
 }
 
@@ -1198,10 +1335,10 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
             // scored wasm path is single-threaded and unaffected).
             let rots: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
             let base_f = (1u64 << p.pbs_baselog) as f64;
-            let mut specs = vec![0.0f64; 7 * 2 * fft.spectrum_len()];
-            native_mt::blind_rotate(p, fft, &sk.fft_pool, &sk.bsk, &rots, &mut acc, &mut specs, base_f);
-            let (a16, b16) = sample_extract16(p, &acc);
-            return key_switch(p, &sk.ksk_a, &a16, b16);
+            let mut specs = vec![0.0f64; 2 * 7 * 2 * fft.spectrum_len()];
+            return native_mt::rotate_extract_ks(
+                p, fft, &sk.fft_pool, &sk.bsk, &sk.ksk_a, &rots, &mut acc, &mut specs, base_f,
+            );
         }
     }
     let last_idx = (0..p.n)
@@ -1214,7 +1351,17 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
         }
-        cmux_assign(p, fft, bsk_i, &mut acc, a_tilde, &mut ws, first, i == last_idx);
+        cmux_assign(
+            p,
+            fft,
+            bsk_i,
+            &mut acc,
+            a_tilde,
+            &sk.rot_tab[a_tilde],
+            &mut ws,
+            first,
+            i == last_idx,
+        );
         first = false;
     }
 
