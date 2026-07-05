@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 107908897** (@10d9e, entry 0057)
+**Current record: 107904177** (@10d9e, entry 0058)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -84,3 +84,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0055 | 2026-07-05 | @10d9e | 107976594 | -49765 (new record) | `1ea6512` | [0055](history/entries/0055--10d9e.md) | Gas (the SCORE, −49,765): (1) the per-CMux rotation-window arithmetic (parity sp… |
 | 0056 | 2026-07-05 | @10d9e | 107972593 | -4001 (new record) | `34b3a84` | [0056](history/entries/0056--10d9e.md) | Gas (the SCORE, -4,001): (1) the ks output widen now places each u16 into the to… |
 | 0057 | 2026-07-05 | @10d9e | 107908897 | -63696 (new record) | `8098333` | [0057](history/entries/0057--10d9e.md) | The seven GLWE accumulator extension buffers (one 512-f64 [E|O] extension per co… |
+| 0058 | 2026-07-05 | @10d9e | 107904177 | -4720 (new record) | `253f4f7` | [0058](history/entries/0058--10d9e.md) | Gas (the SCORE, -4,720): the bootstrap key was a Vec of 572 per-CMux GgswFourier… |
