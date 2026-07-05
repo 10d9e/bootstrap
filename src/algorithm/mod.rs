@@ -667,6 +667,57 @@ fn cmux_assign(
     }
 }
 
+/// One generated-shape CMux (k+1=7, ℓ=1, M=128), no shape dispatch: window offsets
+/// from the keygen table, three straight kernel calls. wasm only.
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn cmux_gen(
+    ggsw_rows: &[f64],
+    acc: &mut GlweAcc,
+    rot: &[u16; 4],
+    ws: &mut FftWs,
+    first: bool,
+    last: bool,
+) {
+    let (p1e, p1o, p2e, p2o) = (
+        rot[0] as usize,
+        rot[1] as usize,
+        rot[2] as usize,
+        rot[3] as usize,
+    );
+    if first {
+        // Mask conceptually all-zero: body-only — 1 forward FFT and a 1×7 MAC; the
+        // mask components are then OVERWRITTEN (inv7_first128).
+        // SAFETY: shapes fixed by the caller's gen-path guard.
+        unsafe {
+            let sp: &mut [f64; 256] = &mut *(ws.specs.as_mut_ptr() as *mut [f64; 256]);
+            fft_gen::fwd_ext_a128(acc.buf.as_ptr().add(6 * 512), p1e, p1o, p2e, p2o, sp);
+            fft_gen::mac_body7_128(ws.specs.as_ptr(), ggsw_rows.as_ptr(), ws.acc.as_mut_ptr());
+            fft_gen::inv7_first128(ws.acc.as_ptr(), acc.buf.as_mut_ptr());
+        }
+        return;
+    }
+    // SAFETY: shapes fixed by the caller's gen-path guard; components are disjoint
+    // regions of the one slab.
+    unsafe {
+        fft_gen::fwd7_mac128(
+            acc.buf.as_ptr(),
+            p1e,
+            p1o,
+            p2e,
+            p2o,
+            ggsw_rows.as_ptr(),
+            ws.acc.as_mut_ptr(),
+        );
+        if last {
+            fft_gen::inv7_last_ext128(ws.acc.as_ptr(), acc.buf.as_ptr(), ws.ext_out.as_mut_ptr());
+            ws.ext_done = true;
+        } else {
+            fft_gen::inv7_add128(ws.acc.as_ptr(), acc.buf.as_mut_ptr());
+        }
+    }
+}
+
 /// Mod-1 read-out of one torus-scale f64 accumulator coefficient, as `u64` (q-scale).
 #[inline]
 fn torus_u64(x: f64) -> u64 {
@@ -1483,6 +1534,26 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
         .unwrap_or(0);
     let mut first = true;
     let ggsw_len = (p.k + 1) * (p.k + 1) * p.pbs_l * 2 * fft.spectrum_len();
+    #[cfg(target_arch = "wasm32")]
+    {
+        if gen_path && p.pbs_l == 1 {
+            // Specialized generated-shape rotation loop: the kernel-shape checks,
+            // parameter loads and dispatch branches leave the per-CMux path — the
+            // loop body is mod-switch, window lookup, three kernel calls.
+            for (i, (ai, bsk_i)) in ct.a.iter().zip(sk.bsk.chunks_exact(ggsw_len)).enumerate() {
+                let a_tilde = mod_switch(*ai, log2_2n);
+                if a_tilde == 0 {
+                    continue; // X^0 ⇒ no-op CMux
+                }
+                // SAFETY: rot_tab has 2N entries; a_tilde < 2N by the mod_switch mask.
+                let rot = unsafe { sk.rot_tab.get_unchecked(a_tilde) };
+                cmux_gen(bsk_i, &mut acc, rot, &mut ws, first, i == last_idx);
+                first = false;
+            }
+            let b16 = ws.ext_out[6 * 256];
+            return key_switch(p, &sk.ksk_a, &ws.ext_out[..6 * 256], b16);
+        }
+    }
     for (i, (ai, bsk_i)) in ct.a.iter().zip(sk.bsk.chunks_exact(ggsw_len)).enumerate() {
         let a_tilde = mod_switch(*ai, log2_2n);
         if a_tilde == 0 {
