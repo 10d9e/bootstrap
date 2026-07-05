@@ -699,25 +699,26 @@ KS_SCHED16 = [(14, 3, 2), (12, 3, 2), (10, 3, 2), (8, 3, 2), (6, 3, 2), (5, 1, 1
 
 def emit_ks_widen(n):
     """Unrolled u16 → u64<<48 widen of the key-switch output (the q' → q scale-back):
-    straight-line, no loop bookkeeping, 15 ops per 8 coordinates."""
+    a u16 shifted 48 bits lands in the TOP TWO BYTES of the little-endian u64, so one
+    byte shuffle against a zero vector produces two finished u64 lanes — 9 ops per 8
+    coordinates instead of the 15 of the extend/shift ladder."""
     _ctr[0] = 0
     lines.clear()
     npad = (n + 7) // 8 * 8
-    emit(f"/// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, {n} coords.")
+    emit(f"/// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, {n} coords —")
+    emit(f"/// pure byte shuffles (u16 → top bytes of the u64 lane), no extends, no shifts.")
     emit(f"/// SAFETY: ab {npad} u16 readable; out {n} u64 writable; +simd128.")
     emit(f"pub unsafe fn ks_widen{n}(ab: *const u16, out: *mut u64) {{")
-    emit(f"    let sh = 48u32;")
+    emit(f"    let z = i64x2_splat(0);")
     full = n // 8
     for i in range(full):
         o = 8 * i
         x = v(); emit(f"    let {x} = v128_load(ab.add({o}) as *const v128);")
-        lo32 = v(); emit(f"    let {lo32} = u32x4_extend_low_u16x8({x});")
-        hi32 = v(); emit(f"    let {hi32} = u32x4_extend_high_u16x8({x});")
-        for half, src in ((0, lo32), (1, hi32)):
-            l = v(); emit(f"    let {l} = i64x2_shl(u64x2_extend_low_u32x4({src}), sh);")
-            h = v(); emit(f"    let {h} = i64x2_shl(u64x2_extend_high_u32x4({src}), sh);")
-            emit(f"    v128_store(out.add({o + 4 * half}) as *mut v128, {l});")
-            emit(f"    v128_store(out.add({o + 4 * half + 2}) as *mut v128, {h});")
+        for h in range(4):
+            b0, b1, b2, b3 = 4 * h, 4 * h + 1, 4 * h + 2, 4 * h + 3
+            y = v()
+            emit(f"    let {y} = i8x16_shuffle::<16, 16, 16, 16, 16, 16, {b0}, {b1}, 16, 16, 16, 16, 16, 16, {b2}, {b3}>({x}, z);")
+            emit(f"    v128_store(out.add({o + 2 * h}) as *mut v128, {y});")
     for i in range(full * 8, n):
         emit(f"    *out.add({i}) = (*ab.add({i}) as u64) << 48;")
     emit("}")
