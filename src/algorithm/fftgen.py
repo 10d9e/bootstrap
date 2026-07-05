@@ -741,42 +741,49 @@ def emit_ks_all16(n, levels, coords, blocks):
     emit(f"/// Digits are extracted in-kernel (i16x8, offset trick), the b tail is i16x8 too.")
     emit(f"/// SAFETY: ab {npad}+1 u16; ksk {blocks}·{bstride} u16; a_ext {blocks}·{coords} u16; +simd128.")
     emit(f"pub unsafe fn ks_all{n}_u16(ab: *mut u16, ksk: *const u16, a_ext: *const u16, koff: u16) {{")
-    emit(f"    let mut d = [0i16; {total}];")
+    FUSE = 8
+    emit(f"    let mut d = [0i16; {FUSE * total}];")
     emit(f"    let mut bacc = i16x8_splat(0);")
-    emit(f"    for g in 0..{blocks}usize {{")
-    emit(f"        let rows = ksk.add(g * {bstride});")
-    emit(f"        let av = a_ext.add(g * {coords});")
+    emit(f"    for g in 0..{blocks // FUSE}usize {{")
     emit(f"        let dp = d.as_mut_ptr();")
     emit(f"        let koffv = i16x8_splat(koff as i16);")
     emit(f"        let m3 = i16x8_splat(3);")
     emit(f"        let c2 = i16x8_splat(2);")
     emit(f"        let m1 = i16x8_splat(1);")
     emit(f"        let c1 = i16x8_splat(1);")
-    for o_ in range(coords // 8):
-        emit(f"        {{")
-        emit(f"            let v = i16x8_add(v128_load(av.add({8 * o_}) as *const v128), koffv);")
-        for lev in range(levels):
-            sh, mk, ct_ = KS_SCHED16[lev]
-            emit(f"            v128_store(dp.add({8 * (o_ * levels + lev)}) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, {sh}), m{mk}), c{ct_}));")
-        emit(f"        }}")
-    # splats: row l = coord c, level lev with c = 8o+delta stored at d[8*(o*levels+lev)+delta]
-    for l in range(total):
-        c, lev = divmod(l, levels)
-        o_, delta = divmod(c, 8)
-        emit(f"        let d{l} = i16x8_splat(d[{8 * (o_ * levels + lev) + delta}]);")
+    for sub in range(FUSE):
+        emit(f"        let rows{sub} = ksk.add((g * {FUSE} + {sub}) * {bstride});")
+        emit(f"        let av{sub} = a_ext.add((g * {FUSE} + {sub}) * {coords});")
+        for o_ in range(coords // 8):
+            emit(f"        {{")
+            emit(f"            let v = i16x8_add(v128_load(av{sub}.add({8 * o_}) as *const v128), koffv);")
+            for lev in range(levels):
+                sh, mk, ct_ = KS_SCHED16[lev]
+                emit(f"            v128_store(dp.add({sub * total + 8 * (o_ * levels + lev)}) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, {sh}), m{mk}), c{ct_}));")
+            emit(f"        }}")
+    # splats for all fused blocks
+    for sub in range(FUSE):
+        for l in range(total):
+            c, lev = divmod(l, levels)
+            o_, delta = divmod(c, 8)
+            emit(f"        let d{sub}_{l} = i16x8_splat(d[{sub * total + 8 * (o_ * levels + lev) + delta}]);")
+    # fused MAC: one ab load/store per chunk covers FUSE blocks' rows
     for o in range(0, npad, 8):
         av2 = load("ab", o)
         acc = av2
-        for l in range(total):
-            rv = load("rows", l * npad + o)
-            t = v(); emit(f"        let {t} = i16x8_sub({acc}, i16x8_mul({rv}, d{l}));")
-            acc = t
+        for sub in range(FUSE):
+            for l in range(total):
+                rv = load(f"rows{sub}", l * npad + o)
+                t = v(); emit(f"        let {t} = i16x8_sub({acc}, i16x8_mul({rv}, d{sub}_{l}));")
+                acc = t
         emit(f"        v128_store(ab.add({o}) as *mut v128, {acc});")
-    # vectorized b tail: b_acc -= Σ d_oct · b_oct
-    emit(f"        let bv = rows.add({total * npad});")
+    # vectorized b tail per fused block
+    for sub in range(FUSE):
+        emit(f"        let bv{sub} = rows{sub}.add({total * npad});")
     emit(f"        let ddp = d.as_ptr();")
-    for u in range(0, total, 8):
-        emit(f"        bacc = i16x8_sub(bacc, i16x8_mul(v128_load(bv.add({u}) as *const v128), v128_load(ddp.add({u}) as *const v128)));")
+    for sub in range(FUSE):
+        for u in range(0, total, 8):
+            emit(f"        bacc = i16x8_sub(bacc, i16x8_mul(v128_load(bv{sub}.add({u}) as *const v128), v128_load(ddp.add({sub * total + u}) as *const v128)));")
     emit(f"    }}")
     emit(f"    let mut b = *ab.add({npad});")
     for lane in range(8):
