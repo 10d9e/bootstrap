@@ -248,7 +248,10 @@ pub struct ServerKey {
     rot_tab: Vec<[u16; 4]>,
     #[cfg(not(target_arch = "wasm32"))]
     fft_pool: FftPool,
-    bsk: Vec<GgswFourier>,
+    /// Bootstrap key, FLAT: CMux i's GGSW at [i·(k+1)²ℓ·2M ..), [oc][row] inside —
+    /// the timed loop walks it with `chunks_exact` (pointer bump, no per-CMux Vec
+    /// pointer chase).
+    bsk: Vec<f64>,
     /// Native threaded-rotation layout: per output column `c`, one contiguous slab
     /// over all CMuxes — `bsk_cols[((c·n + i)·7 + src)·2M ..]` — so each worker's
     /// bootstrap-key traffic is a single forward-sequential ~8 MB stream per column
@@ -322,21 +325,24 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         .collect();
     let glwe_flat: Vec<u64> = glwe_key.iter().flatten().copied().collect();
 
-    let bsk: Vec<GgswFourier> = (0..params.n)
-        .map(|i| ggsw_encrypt_scalar(&params, &fft, &glwe_key, sk.lwe[i], &mut rng))
-        .collect();
+    let ggsw_len = (params.k + 1) * (params.k + 1) * params.pbs_l * 2 * fft.spectrum_len();
+    let mut bsk: Vec<f64> = Vec::with_capacity(params.n * ggsw_len);
+    for i in 0..params.n {
+        let g = ggsw_encrypt_scalar(&params, &fft, &glwe_key, sk.lwe[i], &mut rng);
+        bsk.extend_from_slice(&g.rows);
+    }
 
     // Native: repack the bootstrap key into per-column slabs (see `ServerKey::bsk_cols`).
     #[cfg(not(target_arch = "wasm32"))]
     let bsk_cols: Vec<f64> = if params.k + 1 == 7 && params.pbs_l == 1 {
         let m2 = 2 * fft.spectrum_len();
         let mut cols = vec![0.0f64; 7 * params.n * 7 * m2];
-        for (i, g) in bsk.iter().enumerate() {
+        for (i, g) in bsk.chunks_exact(ggsw_len).enumerate() {
             for c in 0..7 {
-                let src_off = c * 7 * m2; // [oc][row] layout inside GgswFourier
+                let src_off = c * 7 * m2; // [oc][row] layout inside a GGSW block
                 let dst_off = ((c * params.n + i) * 7) * m2;
                 cols[dst_off..dst_off + 7 * m2]
-                    .copy_from_slice(&g.rows[src_off..src_off + 7 * m2]);
+                    .copy_from_slice(&g[src_off..src_off + 7 * m2]);
             }
         }
         cols
@@ -525,7 +531,7 @@ fn ggsw_encrypt_scalar(
 fn cmux_assign(
     p: &Params,
     fft: &NegacyclicFft,
-    ggsw: &GgswFourier,
+    ggsw_rows: &[f64],
     acc: &mut GlweAcc,
     r: usize,
     rot: &[u16; 4],
@@ -576,7 +582,7 @@ fn cmux_assign(
                 unsafe {
                     fft_gen::mac_body7_128(
                         ws.specs.as_ptr(),
-                        ggsw.rows.as_ptr(),
+                        ggsw_rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
                     );
                 }
@@ -598,7 +604,7 @@ fn cmux_assign(
                         p1o,
                         p2e,
                         p2o,
-                        ggsw.rows.as_ptr(),
+                        ggsw_rows.as_ptr(),
                         ws.acc.as_mut_ptr(),
                     );
                 }
@@ -651,7 +657,7 @@ fn cmux_assign(
                 fma(
                     &mut ws.acc[oc * m2..(oc + 1) * m2],
                     &ws.spec,
-                    &ggsw.rows[row..row + m2],
+                    &ggsw_rows[row..row + m2],
                 );
             }
         }
@@ -1118,9 +1124,9 @@ mod native_mt {
         specs: *mut f64, // 2 parities × 7 slots × 2M (double-buffered)
         m2: usize,
         /// spec_gen[par][slot] = executed-step number whose spectrum is published
-        spec_gen: [[AtomicUsize; 7]; 2],
+        spec_gen: [[AtomicUsize; 7]; 4],
         /// consumed[par][slot] = total consumption count (6 per publication)
-        consumed: [[AtomicUsize; 7]; 2],
+        consumed: [[AtomicUsize; 7]; 4],
         /// fused tail: extracted a16 (kN) and per-worker key-switch partials
         a16: *mut u16,
         ab_partials: *mut u16, // 6 × (n8 + 1)
@@ -1161,8 +1167,8 @@ mod native_mt {
             comp_len,
             specs: specs.as_mut_ptr(),
             m2,
-            spec_gen: [[Z; 7], [Z; 7]],
-            consumed: [[Z; 7], [Z; 7]],
+            spec_gen: [[Z; 7], [Z; 7], [Z; 7], [Z; 7]],
+            consumed: [[Z; 7], [Z; 7], [Z; 7], [Z; 7]],
             a16: a16.as_mut_ptr(),
             ab_partials: ab_partials.as_mut_ptr(),
             n8,
@@ -1224,10 +1230,10 @@ mod native_mt {
                     let i = iu as usize;
                     let r = r16 as usize;
                     let step = si + 1;
-                    let par = step & 1;
+                    let par = step & 3;
                     let first = si == 0;
                     let own6 = si % 6 == t;
-                    let prior = (step + 1) / 2 - 1; // times this parity slot was written before
+                    let prior = (step - 1) / 4; // times this parity slot was written before
                     unsafe {
                         let colbase = ((t * shared.n_lwe + i) * 7) * shared.m2;
                         let colbase6 = ((6 * shared.n_lwe + i) * 7) * shared.m2;
@@ -1316,17 +1322,36 @@ mod native_mt {
                                 // col 6 uses 0..6 — exactly the historical sequences.
                                 let mut pairs: [(*const f64, *const f64); 7] =
                                     [(std::ptr::null(), std::ptr::null()); 7];
-                                for (k, pr) in pairs.iter_mut().enumerate() {
+                                // src 6 (the rotating spectrum, published second by its
+                                // owner) sits at FIXED position p6 in the column's FP
+                                // order. Run the MAC prefix on the early static spectra
+                                // first; only the suffix waits for spec 6 — the column's
+                                // memory streaming overlaps the owner's second forward.
+                                // Split fma calls are bit-identical to the fused chain.
+                                let p6 = if c == 6 { 6 } else { 6 - c };
+                                let mut tcur = 0usize;
+                                let tend = 7 * shared.m2;
+                                let mut tsink = 0.0f64;
+                                for k in 0..7usize {
                                     let src = if c == 6 { k } else { (c + k) % 7 };
                                     pt!(2, while shared.spec_gen[par][src].load(Ordering::Acquire) != step {
-                                        std::hint::spin_loop();
+                                        if tcur < tend {
+                                            tsink += *colrows.get_unchecked(tcur);
+                                            tcur += 16;
+                                        } else {
+                                            std::hint::spin_loop();
+                                        }
                                     });
-                                    *pr = (
+                                    pairs[k] = (
                                         shared.specs.add((par * 7 + src) * shared.m2) as *const f64,
                                         colrows.as_ptr().add(src * shared.m2),
                                     );
+                                    if k + 1 == p6 {
+                                        pt!(3, fft::fma7_set(&mut acc_col, &pairs[..p6], true));
+                                    }
                                 }
-                                pt!(3, fft::fma7_set(&mut acc_col, &pairs, std::ptr::null(), 0));
+                                std::hint::black_box(tsink);
+                                pt!(3, fft::fma7_set(&mut acc_col, &pairs[p6..], false));
                             }
                             let comp = std::slice::from_raw_parts_mut(shared.acc_comps[c], shared.comp_len);
                             pt!(4, my_fft.inverse_add_into(&acc_col, comp));
@@ -1446,7 +1471,7 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
             // scored wasm path is single-threaded and unaffected).
             let rots: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
             let base_f = (1u64 << p.pbs_baselog) as f64;
-            let mut specs = vec![0.0f64; 2 * 7 * 2 * fft.spectrum_len()];
+            let mut specs = vec![0.0f64; 4 * 7 * 2 * fft.spectrum_len()];
             return native_mt::rotate_extract_ks(
                 p, fft, &sk.fft_pool, &sk.bsk_cols, &sk.ksk_a, &rots, &mut acc, &mut specs, base_f,
             );
@@ -1457,7 +1482,8 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
         .find(|&i| mod_switch(ct.a[i], log2_2n) != 0)
         .unwrap_or(0);
     let mut first = true;
-    for (i, (ai, bsk_i)) in ct.a.iter().zip(&sk.bsk).enumerate() {
+    let ggsw_len = (p.k + 1) * (p.k + 1) * p.pbs_l * 2 * fft.spectrum_len();
+    for (i, (ai, bsk_i)) in ct.a.iter().zip(sk.bsk.chunks_exact(ggsw_len)).enumerate() {
         let a_tilde = mod_switch(*ai, log2_2n);
         if a_tilde == 0 {
             continue; // X^0 ⇒ no-op CMux
