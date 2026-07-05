@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 108026359** (@10d9e, entry 0054)
+**Current record: 107976594** (@10d9e, entry 0055)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -81,3 +81,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0052 | 2026-07-04 | @10d9e | 108026520 | -127680 (new record) | `b366262` | [0052](history/entries/0052--10d9e.md) | The merged untangle in fwd7_mac128 produces each conjugate-mirror spectrum group… |
 | 0053 | 2026-07-05 | @10d9e | 108026397 | -123 (new record) | `2b31620` | [0053](history/entries/0053--10d9e.md) | The forward kernels took the gadget base as a runtime argument (±B, the sign car… |
 | 0054 | 2026-07-05 | @10d9e | 108026359 | -38 (new record) | `2c9a080` | [0054](history/entries/0054--10d9e.md) | Gas side (the SCORE): the ks output widen kernel now covers the full padded widt… |
+| 0055 | 2026-07-05 | @10d9e | 107976594 | -49765 (new record) | `1ea6512` | [0055](history/entries/0055--10d9e.md) | Gas (the SCORE, −49,765): (1) the per-CMux rotation-window arithmetic (parity sp… |
