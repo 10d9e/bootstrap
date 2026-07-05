@@ -941,6 +941,83 @@ def emit_ksmac_xb_batch(n, levels, coords):
     print("\n".join(lines))
     print()
 
+def emit_first128(kp1):
+    """First-CMux forward half in ONE kernel: the body component's digit-extracting
+    FFT (mask is conceptually zero) + merged conj-pair untangle + the 1x(k+1) MAC,
+    spectra never leaving registers - the specs buffer round-trip of the old
+    fwd_ext_a128 -> mac_body7_128 pair disappears."""
+    _ctr[0] = 0
+    lines.clear()
+    emit(f"/// Fused first-CMux forward: body-only FFT + untangle + 1x{kp1} MAC (mask is zero).")
+    emit(f"/// SAFETY: ext 512 f64 (body component); windows in [0,512); rows {kp1}*{kp1}*256 f64;")
+    emit(f"/// accs {kp1}*256 f64; +simd128.")
+    emit("#[inline(always)]")
+    emit(f"#[allow(clippy::too_many_arguments)]")
+    emit(f"pub unsafe fn first128(ext: *const f64, p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, rows: *const f64, accs: *mut f64) {{")
+    emit(f"    let s2v = f64x2_splat({fl(S2)});")
+    emit(f"    let basev = f64x2_splat({fl(2 ** PBS_BASELOG)}); // B = 2^pbs_baselog")
+    comp = kp1 - 1
+    emit(f"    // ---- body component: pack+digits+h1, h4, h16, cross ----")
+    emit(f"    let mut nre_buf = [0.0f64; 128];")
+    emit(f"    let mut nim_buf = [0.0f64; 128];")
+    emit(f"    {{")
+    emit(f"    let rot_e = ext.add(p1_e);")
+    emit(f"    let rot_o = ext.add(p1_o);")
+    emit(f"    let c_e = ext.add(p2_e);")
+    emit(f"    let c_o = ext.add(p2_o);")
+    emit(f"    let nre = nre_buf.as_mut_ptr();")
+    emit(f"    let nim = nim_buf.as_mut_ptr();")
+    xs = []
+    for t in range(HALF):
+        tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
+        digs = []
+        for arr_r, arr_c in (("rot_e", "c_e"), ("rot_o", "c_o")):
+            rv = load(arr_r, 2 * t)
+            cv = load(arr_c, 2 * t)
+            t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
+            y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
+            d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
+            digs.append(d)
+        xs.append(cmul_const(digs[0], digs[1], tw[0], tw[1]))
+    X = sr_fft(xs, forward=True)
+    emit_cross_ssa(X, forward=True)
+    emit(f"    }}")
+    emit(f"    // ---- merged untangle + 1x{kp1} MAC ----")
+    for k in range(0, HALF, 2):
+        kb = M - 2 - k
+        om = [complex(math.cos(-math.pi * (2 * (k + u) + 1) / N), math.sin(-math.pi * (2 * (k + u) + 1) / N)) for u in (0, 1)]
+        omp = [w * complex(0.0, -1.0) for w in om]
+        ckr = v(); emit(f"    let {ckr} = v128_load(nre_buf.as_ptr().add({k}) as *const v128);")
+        cki = v(); emit(f"    let {cki} = v128_load(nim_buf.as_ptr().add({k}) as *const v128);")
+        rr = v(); emit(f"    let {rr} = v128_load(nre_buf.as_ptr().add({kb}) as *const v128);")
+        ri = v(); emit(f"    let {ri} = v128_load(nim_buf.as_ptr().add({kb}) as *const v128);")
+        cmr = revlanes(rr)
+        cmi = revlanes(ri)
+        ur = add(ckr, cmr)
+        ui = sub(cki, cmi)
+        wr = sub(ckr, cmr)
+        wi = add(cki, cmi)
+        pr, pi = cmul_const(wr, wi, omp[0], omp[1])
+        specA = (add(ur, pr), add(ui, pi))
+        sbr_ = sub(ur, pr)
+        sbi_ = sub(ui, pi)
+        specB = (revlanes(sbr_), revlanes(sbi_))
+        for grp, spec, negi in ((k, specA, False), (kb, specB, True)):
+            xr, xi = spec
+            for oc in range(kp1):
+                ro = (oc * kp1 + comp) * 256 + grp
+                yr = v(); emit(f"    let {yr} = v128_load(rows.add({ro}) as *const v128);")
+                yi = v(); emit(f"    let {yi} = v128_load(rows.add({ro + 128}) as *const v128);")
+                op_re = "f64x2_add" if negi else "f64x2_sub"
+                op_im = "f64x2_sub" if negi else "f64x2_add"
+                prr = v(); emit(f"    let {prr} = {op_re}(f64x2_mul({xr}, {yr}), f64x2_mul({xi}, {yi}));")
+                pii = v(); emit(f"    let {pii} = {op_im}(f64x2_mul({xr}, {yi}), f64x2_mul({xi}, {yr}));")
+                emit(f"    v128_store(accs.add({oc * 256 + grp}) as *mut v128, {prr});")
+                emit(f"    v128_store(accs.add({oc * 256 + 128 + grp}) as *mut v128, {pii});")
+    emit("}")
+    print("\n".join(lines))
+    print()
+
 def emit_inv7_last_ext(kp1):
     """Final-CMux inverse fused with sample-extract, all mod 2^16: for each mask
     component the untwist output pairs (new lower-copy values old − delta) convert
@@ -1181,6 +1258,7 @@ print("use core::arch::wasm32::*;")
 print()
 emit_fwd()
 emit_fwd_ext(False)
+emit_first128(7)
 emit_fwd7_mac(7)
 emit_mac_first(7)
 emit_inv()
