@@ -25,6 +25,7 @@ import math
 M = 128
 N = 2 * M
 LOG2M = 7
+PBS_BASELOG = 22  # single-level gadget base (must match params().pbs_baselog)
 
 def rev(j, bits=LOG2M):
     out = 0
@@ -344,21 +345,20 @@ def emit_fwd_ext(negated):
     emit(f"/// digits of (rot − acc) are computed in the pack step from the [−acc|acc]")
     emit(f"/// extension buffer — no digit buffer, no separate decompose pass.")
     emit(f"/// SAFETY: ext 512 f64 ([−acc|acc]); rot points into ext with 256 readable; +simd128.")
-    emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, spec: &mut [f64; 256]) {{")
+    emit(f"pub unsafe fn fwd_ext_{var}128(ext: *const f64, p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, spec: &mut [f64; 256]) {{")
     emit("    let spec = spec.as_mut_ptr();")
-    emit("    let rot_e = ext.add(rot_e_off);")
-    emit("    let rot_o = ext.add(rot_o_off);")
-    emit("    let c_e = ext.add(c_half);")
-    emit("    let c_o = ext.add(256 + c_half);")
+    emit("    let rot_e = ext.add(p1_e);")
+    emit("    let rot_o = ext.add(p1_o);")
+    emit("    let c_e = ext.add(p2_e);")
+    emit("    let c_o = ext.add(p2_o);")
     emit("    let mut nre_buf = [0.0f64; 128];")
     emit("    let mut nim_buf = [0.0f64; 128];")
     emit("    let nre = nre_buf.as_mut_ptr();")
     emit("    let nim = nim_buf.as_mut_ptr();")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
-    if negated:
-        emit("    let basev = f64x2_splat(-base); // digit sign flip folded into the scale")
-    else:
-        emit("    let basev = f64x2_splat(base);")
+    # digits = round(frac(p1 − p2)·B): the caller swaps p1/p2 for the r ≥ N sign
+    # (round(−x) = −round(x), bit-exact), so B is a compile-time constant.
+    emit(f"    let basev = f64x2_splat({fl(2 ** PBS_BASELOG)}); // B = 2^pbs_baselog (sign via p1/p2 swap)")
     xs = []
     for t in range(HALF):
         tw = [complex(math.cos(-math.pi * (2 * t + u) / M), math.sin(-math.pi * (2 * t + u) / M)) for u in (0, 1)]
@@ -369,8 +369,7 @@ def emit_fwd_ext(negated):
             # Torus-scale accumulator: (rot − c) IS the mod-1-able value, no ·2^-64.
             # The r ≥ N variant folds its sign into the (−base) scale constant; the
             # variant here only selects operand association for exact parity with it.
-            op = "f64x2_add" if negated else "f64x2_sub"
-            t0 = v(); emit(f"    let {t0} = {op}({rv}, {cv});")
+            t0 = v(); emit(f"    let {t0} = f64x2_sub({rv}, {cv});")
             y = v(); emit(f"    let {y} = f64x2_sub({t0}, f64x2_nearest({t0}));")
             d = v(); emit(f"    let {d} = f64x2_nearest(f64x2_mul({y}, basev));")
             digs.append(d)
@@ -420,9 +419,11 @@ def emit_fwd7_mac(kp1):
     emit(f"/// c_off ∈ {{0, 256}}; rows {kp1}·{kp1}×256 f64; accs {kp1}×256 f64; +simd128.")
     emit("#[inline(always)]")
     emit(f"#[allow(clippy::too_many_arguments)]")
-    emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, rows: *const f64, accs: *mut f64) {{")
+    emit(f"pub unsafe fn fwd7_mac128(exts: [*const f64; {kp1}], p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, rows: *const f64, accs: *mut f64) {{")
     emit(f"    let s2v = f64x2_splat({fl(S2)});")
-    emit("    let basev = f64x2_splat(base);")
+    emit("    // digits = round(frac(p1 − p2)·B): the caller swaps p1/p2 for the r ≥ N")
+    emit("    // sign (round(−x) = −round(x), bit-exact), so B is a plain constant.")
+    emit(f"    let basev = f64x2_splat({fl(2 ** PBS_BASELOG)}); // B = 2^pbs_baselog")
     # per-component natural-order buffers after cross
     for i in range(kp1):
         emit(f"    let mut nre{i}_buf = [0.0f64; 128];")
@@ -434,10 +435,10 @@ def emit_fwd7_mac(kp1):
     for comp in range(kp1):
         emit(f"    // ---- component {comp}: pack+digits+h1, h4, h16, cross ----")
         emit(f"    {{")
-        emit(f"    let rot_e = exts[{comp}].add(rot_e_off);")
-        emit(f"    let rot_o = exts[{comp}].add(rot_o_off);")
-        emit(f"    let c_e = exts[{comp}].add(c_half);")
-        emit(f"    let c_o = exts[{comp}].add(256 + c_half);")
+        emit(f"    let rot_e = exts[{comp}].add(p1_e);")
+        emit(f"    let rot_o = exts[{comp}].add(p1_o);")
+        emit(f"    let c_e = exts[{comp}].add(p2_e);")
+        emit(f"    let c_o = exts[{comp}].add(p2_o);")
         emit(f"    let nre = nre{comp}_buf.as_mut_ptr();")
         emit(f"    let nim = nim{comp}_buf.as_mut_ptr();")
         xs = []

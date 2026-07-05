@@ -3038,18 +3038,18 @@ pub unsafe fn fwd128(coeffs: &[f64; 256], spec: &mut [f64; 256]) {
 /// digits of (rot − acc) are computed in the pack step from the [−acc|acc]
 /// extension buffer — no digit buffer, no separate decompose pass.
 /// SAFETY: ext 512 f64 ([−acc|acc]); rot points into ext with 256 readable; +simd128.
-pub unsafe fn fwd_ext_a128(ext: *const f64, rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, spec: &mut [f64; 256]) {
+pub unsafe fn fwd_ext_a128(ext: *const f64, p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, spec: &mut [f64; 256]) {
     let spec = spec.as_mut_ptr();
-    let rot_e = ext.add(rot_e_off);
-    let rot_o = ext.add(rot_o_off);
-    let c_e = ext.add(c_half);
-    let c_o = ext.add(256 + c_half);
+    let rot_e = ext.add(p1_e);
+    let rot_o = ext.add(p1_o);
+    let c_e = ext.add(p2_e);
+    let c_o = ext.add(p2_o);
     let mut nre_buf = [0.0f64; 128];
     let mut nim_buf = [0.0f64; 128];
     let nre = nre_buf.as_mut_ptr();
     let nim = nim_buf.as_mut_ptr();
     let s2v = f64x2_splat(0.7071067811865476f64);
-    let basev = f64x2_splat(base);
+    let basev = f64x2_splat(4194304.0f64); // B = 2^pbs_baselog (sign via p1/p2 swap)
     let v1 = v128_load(rot_e.add(0) as *const v128);
     let v2 = v128_load(c_e.add(0) as *const v128);
     let v3 = f64x2_sub(v1, v2);
@@ -6391,9 +6391,11 @@ pub unsafe fn fwd_ext_a128(ext: *const f64, rot_e_off: usize, rot_o_off: usize, 
 /// c_off ∈ {0, 256}; rows 7·7×256 f64; accs 7×256 f64; +simd128.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: usize, c_half: usize, base: f64, rows: *const f64, accs: *mut f64) {
+pub unsafe fn fwd7_mac128(exts: [*const f64; 7], p1_e: usize, p1_o: usize, p2_e: usize, p2_o: usize, rows: *const f64, accs: *mut f64) {
     let s2v = f64x2_splat(0.7071067811865476f64);
-    let basev = f64x2_splat(base);
+    // digits = round(frac(p1 − p2)·B): the caller swaps p1/p2 for the r ≥ N
+    // sign (round(−x) = −round(x), bit-exact), so B is a plain constant.
+    let basev = f64x2_splat(4194304.0f64); // B = 2^pbs_baselog
     let mut nre0_buf = [0.0f64; 128];
     let mut nim0_buf = [0.0f64; 128];
     let mut nre1_buf = [0.0f64; 128];
@@ -6410,10 +6412,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     let mut nim6_buf = [0.0f64; 128];
     // ---- component 0: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[0].add(rot_e_off);
-    let rot_o = exts[0].add(rot_o_off);
-    let c_e = exts[0].add(c_half);
-    let c_o = exts[0].add(256 + c_half);
+    let rot_e = exts[0].add(p1_e);
+    let rot_o = exts[0].add(p1_o);
+    let c_e = exts[0].add(p2_e);
+    let c_o = exts[0].add(p2_o);
     let nre = nre0_buf.as_mut_ptr();
     let nim = nim0_buf.as_mut_ptr();
     let v1 = v128_load(rot_e.add(0) as *const v128);
@@ -8950,10 +8952,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 1: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[1].add(rot_e_off);
-    let rot_o = exts[1].add(rot_o_off);
-    let c_e = exts[1].add(c_half);
-    let c_o = exts[1].add(256 + c_half);
+    let rot_e = exts[1].add(p1_e);
+    let rot_o = exts[1].add(p1_o);
+    let c_e = exts[1].add(p2_e);
+    let c_o = exts[1].add(p2_o);
     let nre = nre1_buf.as_mut_ptr();
     let nim = nim1_buf.as_mut_ptr();
     let v2404 = v128_load(rot_e.add(0) as *const v128);
@@ -11490,10 +11492,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 2: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[2].add(rot_e_off);
-    let rot_o = exts[2].add(rot_o_off);
-    let c_e = exts[2].add(c_half);
-    let c_o = exts[2].add(256 + c_half);
+    let rot_e = exts[2].add(p1_e);
+    let rot_o = exts[2].add(p1_o);
+    let c_e = exts[2].add(p2_e);
+    let c_o = exts[2].add(p2_o);
     let nre = nre2_buf.as_mut_ptr();
     let nim = nim2_buf.as_mut_ptr();
     let v4807 = v128_load(rot_e.add(0) as *const v128);
@@ -14030,10 +14032,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 3: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[3].add(rot_e_off);
-    let rot_o = exts[3].add(rot_o_off);
-    let c_e = exts[3].add(c_half);
-    let c_o = exts[3].add(256 + c_half);
+    let rot_e = exts[3].add(p1_e);
+    let rot_o = exts[3].add(p1_o);
+    let c_e = exts[3].add(p2_e);
+    let c_o = exts[3].add(p2_o);
     let nre = nre3_buf.as_mut_ptr();
     let nim = nim3_buf.as_mut_ptr();
     let v7210 = v128_load(rot_e.add(0) as *const v128);
@@ -16570,10 +16572,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 4: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[4].add(rot_e_off);
-    let rot_o = exts[4].add(rot_o_off);
-    let c_e = exts[4].add(c_half);
-    let c_o = exts[4].add(256 + c_half);
+    let rot_e = exts[4].add(p1_e);
+    let rot_o = exts[4].add(p1_o);
+    let c_e = exts[4].add(p2_e);
+    let c_o = exts[4].add(p2_o);
     let nre = nre4_buf.as_mut_ptr();
     let nim = nim4_buf.as_mut_ptr();
     let v9613 = v128_load(rot_e.add(0) as *const v128);
@@ -19110,10 +19112,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 5: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[5].add(rot_e_off);
-    let rot_o = exts[5].add(rot_o_off);
-    let c_e = exts[5].add(c_half);
-    let c_o = exts[5].add(256 + c_half);
+    let rot_e = exts[5].add(p1_e);
+    let rot_o = exts[5].add(p1_o);
+    let c_e = exts[5].add(p2_e);
+    let c_o = exts[5].add(p2_o);
     let nre = nre5_buf.as_mut_ptr();
     let nim = nim5_buf.as_mut_ptr();
     let v12016 = v128_load(rot_e.add(0) as *const v128);
@@ -21650,10 +21652,10 @@ pub unsafe fn fwd7_mac128(exts: [*const f64; 7], rot_e_off: usize, rot_o_off: us
     }
     // ---- component 6: pack+digits+h1, h4, h16, cross ----
     {
-    let rot_e = exts[6].add(rot_e_off);
-    let rot_o = exts[6].add(rot_o_off);
-    let c_e = exts[6].add(c_half);
-    let c_o = exts[6].add(256 + c_half);
+    let rot_e = exts[6].add(p1_e);
+    let rot_o = exts[6].add(p1_o);
+    let c_e = exts[6].add(p2_e);
+    let c_o = exts[6].add(p2_o);
     let nre = nre6_buf.as_mut_ptr();
     let nim = nim6_buf.as_mut_ptr();
     let v14419 = v128_load(rot_e.add(0) as *const v128);
