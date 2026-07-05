@@ -141308,9 +141308,9 @@ pub unsafe fn ks_all572_u16(ab: *mut u16, ksk: *const u16, a_ext: *const u16, ko
     *ab.add(576) = b;
 }
 
-/// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, 572 coords.
-/// SAFETY: ab 576 u16 readable; out 572 u64 writable; +simd128.
-pub unsafe fn ks_widen572(ab: *const u16, out: *mut u64) {
+/// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, 576 coords.
+/// SAFETY: ab 576 u16 readable; out 576 u64 writable; +simd128.
+pub unsafe fn ks_widen576(ab: *const u16, out: *mut u64) {
     let sh = 48u32;
     let v1 = v128_load(ab.add(0) as *const v128);
     let v2 = u32x4_extend_low_u16x8(v1);
@@ -142093,9 +142093,16 @@ pub unsafe fn ks_widen572(ab: *const u16, out: *mut u64) {
     let v497 = i64x2_shl(u64x2_extend_high_u32x4(v493), sh);
     v128_store(out.add(564) as *mut v128, v496);
     v128_store(out.add(566) as *mut v128, v497);
-    *out.add(568) = (*ab.add(568) as u64) << 48;
-    *out.add(569) = (*ab.add(569) as u64) << 48;
-    *out.add(570) = (*ab.add(570) as u64) << 48;
-    *out.add(571) = (*ab.add(571) as u64) << 48;
+    let v498 = v128_load(ab.add(568) as *const v128);
+    let v499 = u32x4_extend_low_u16x8(v498);
+    let v500 = u32x4_extend_high_u16x8(v498);
+    let v501 = i64x2_shl(u64x2_extend_low_u32x4(v499), sh);
+    let v502 = i64x2_shl(u64x2_extend_high_u32x4(v499), sh);
+    v128_store(out.add(568) as *mut v128, v501);
+    v128_store(out.add(570) as *mut v128, v502);
+    let v503 = i64x2_shl(u64x2_extend_low_u32x4(v500), sh);
+    let v504 = i64x2_shl(u64x2_extend_high_u32x4(v500), sh);
+    v128_store(out.add(572) as *mut v128, v503);
+    v128_store(out.add(574) as *mut v128, v504);
 }
 
