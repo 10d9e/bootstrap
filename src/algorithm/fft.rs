@@ -371,6 +371,100 @@ pub fn fma(acc: &mut [f64], a: &[f64], b: &[f64]) {
     }
 }
 
+/// Native threaded-rotation MAC: all seven `(spec, row)` products of one output column
+/// accumulated in registers per element, in the given pair order — element-wise the
+/// exact FP sequence of seven chained [`fma`] calls onto a zeroed accumulator, so the
+/// results are bit-identical while the accumulator column is loaded/stored once
+/// instead of seven times. `acc` is OVERWRITTEN (chain starts at 0).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fma7_set(acc: &mut [f64], srcs: &[(*const f64, *const f64); 7], pf: *const f64, pf_len: usize) {
+    let m = acc.len() / 2;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON baseline on aarch64; all pointers reference 2m-length buffers.
+        unsafe { fma7_neon(acc, srcs, m, pf, pf_len) };
+        return;
+    }
+    let _ = (pf, pf_len);
+    #[allow(unreachable_code)]
+    {
+        let (ar, ai) = acc.split_at_mut(m);
+        for j in 0..m {
+            let mut cr = 0.0f64;
+            let mut ci = 0.0f64;
+            for &(s, r) in srcs {
+                // SAFETY: caller guarantees 2m-length buffers.
+                let (xr, xi) = unsafe { (*s.add(j), *s.add(m + j)) };
+                let (yr, yi) = unsafe { (*r.add(j), *r.add(m + j)) };
+                cr = xi.mul_add(-yi, xr.mul_add(yr, cr));
+                ci = xi.mul_add(yr, xr.mul_add(yi, ci));
+            }
+            ar[j] = cr;
+            ai[j] = ci;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fma7_neon(
+    acc: &mut [f64],
+    srcs: &[(*const f64, *const f64); 7],
+    m: usize,
+    pf: *const f64,
+    pf_len: usize,
+) {
+    use std::arch::aarch64::*;
+    let ap = acc.as_mut_ptr();
+    // four independent chains (4 bins, re+im) per pass: ILP across the 14-deep
+    // fma dependency chains. Each pass also issues four spread-out L2 prefetches
+    // of the NEXT slab (bursts of prfm get dropped; a slow drip does not).
+    let _ = (pf, pf_len);
+    let mut o = 0usize;
+    while o + 4 <= m {
+        let mut ar0 = vdupq_n_f64(0.0);
+        let mut ar1 = vdupq_n_f64(0.0);
+        let mut ai0 = vdupq_n_f64(0.0);
+        let mut ai1 = vdupq_n_f64(0.0);
+        for &(s, r) in srcs {
+            let xr0 = vld1q_f64(s.add(o));
+            let xr1 = vld1q_f64(s.add(o + 2));
+            let xi0 = vld1q_f64(s.add(m + o));
+            let xi1 = vld1q_f64(s.add(m + o + 2));
+            let yr0 = vld1q_f64(r.add(o));
+            let yr1 = vld1q_f64(r.add(o + 2));
+            let yi0 = vld1q_f64(r.add(m + o));
+            let yi1 = vld1q_f64(r.add(m + o + 2));
+            ar0 = vfmaq_f64(ar0, xr0, yr0);
+            ar0 = vfmsq_f64(ar0, xi0, yi0);
+            ar1 = vfmaq_f64(ar1, xr1, yr1);
+            ar1 = vfmsq_f64(ar1, xi1, yi1);
+            ai0 = vfmaq_f64(ai0, xr0, yi0);
+            ai0 = vfmaq_f64(ai0, xi0, yr0);
+            ai1 = vfmaq_f64(ai1, xr1, yi1);
+            ai1 = vfmaq_f64(ai1, xi1, yr1);
+        }
+        vst1q_f64(ap.add(o), ar0);
+        vst1q_f64(ap.add(o + 2), ar1);
+        vst1q_f64(ap.add(m + o), ai0);
+        vst1q_f64(ap.add(m + o + 2), ai1);
+        o += 4;
+    }
+    while o < m {
+        let mut cr = 0.0f64;
+        let mut ci = 0.0f64;
+        for &(s, r) in srcs {
+            let (xr, xi) = (*s.add(o), *s.add(m + o));
+            let (yr, yi) = (*r.add(o), *r.add(m + o));
+            cr = xi.mul_add(-yi, xr.mul_add(yr, cr));
+            ci = xi.mul_add(yr, xr.mul_add(yi, ci));
+        }
+        *ap.add(o) = cr;
+        *ap.add(m + o) = ci;
+        o += 1;
+    }
+}
+
 /// simd128 MAC for the **scored wasm build** (no fused multiply-add in baseline simd128,
 /// so `acc ± x·y` is an explicit mul then add/sub — deterministic on every engine, unlike
 /// relaxed-simd).
