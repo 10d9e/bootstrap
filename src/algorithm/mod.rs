@@ -294,7 +294,7 @@ pub fn params() -> Params {
     // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 571,           // LWE floor at σ=2^50.545 (≥128-bit): margin slack (3.9 in-VM) buys one more CMux off
+        n: 571,           // LWE floor at σ=2^50.545 (≥128-bit; n=570 reads 127.8 — dead)
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
@@ -686,13 +686,20 @@ fn cmux_gen(
         rot[3] as usize,
     );
     if first {
-        // Mask conceptually all-zero: body-only — 1 forward FFT and a 1×7 MAC; the
-        // mask components are then OVERWRITTEN (inv7_first128).
+        // Mask conceptually all-zero: body-only — one fused forward+untangle+1×7 MAC
+        // kernel (spectra never leave registers); the mask components are then
+        // OVERWRITTEN (inv7_first128).
         // SAFETY: shapes fixed by the caller's gen-path guard.
         unsafe {
-            let sp: &mut [f64; 256] = &mut *(ws.specs.as_mut_ptr() as *mut [f64; 256]);
-            fft_gen::fwd_ext_a128(acc.buf.as_ptr().add(6 * 512), p1e, p1o, p2e, p2o, sp);
-            fft_gen::mac_body7_128(ws.specs.as_ptr(), ggsw_rows.as_ptr(), ws.acc.as_mut_ptr());
+            fft_gen::first128(
+                acc.buf.as_ptr().add(6 * 512),
+                p1e,
+                p1o,
+                p2e,
+                p2o,
+                ggsw_rows.as_ptr(),
+                ws.acc.as_mut_ptr(),
+            );
             fft_gen::inv7_first128(ws.acc.as_ptr(), acc.buf.as_mut_ptr());
         }
         return;
@@ -1538,17 +1545,46 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     {
         if gen_path && p.pbs_l == 1 {
             // Specialized generated-shape rotation loop: the kernel-shape checks,
-            // parameter loads and dispatch branches leave the per-CMux path — the
-            // loop body is mod-switch, window lookup, three kernel calls.
-            for (i, (ai, bsk_i)) in ct.a.iter().zip(sk.bsk.chunks_exact(ggsw_len)).enumerate() {
+            // parameter loads and dispatch branches leave the per-CMux path, and the
+            // first/last CMuxes are PEELED so the steady-state body carries no
+            // per-iteration `first` / `last` tests — mod-switch, window lookup,
+            // two kernel calls.
+            let _ = first;
+            let mut iter = ct.a.iter().zip(sk.bsk.chunks_exact(ggsw_len)).enumerate();
+            // peeled first nonzero rotation
+            let mut fidx = usize::MAX;
+            for (i, (ai, bsk_i)) in iter.by_ref() {
                 let a_tilde = mod_switch(*ai, log2_2n);
                 if a_tilde == 0 {
                     continue; // X^0 ⇒ no-op CMux
                 }
-                // SAFETY: rot_tab has 2N entries; a_tilde < 2N by the mod_switch mask.
                 let rot = unsafe { sk.rot_tab.get_unchecked(a_tilde) };
-                cmux_gen(bsk_i, &mut acc, rot, &mut ws, first, i == last_idx);
-                first = false;
+                cmux_gen(bsk_i, &mut acc, rot, &mut ws, true, false);
+                fidx = i;
+                break;
+            }
+            if fidx >= last_idx {
+                // degenerate: zero or one nonzero rotation — no fused extract ran
+                let (a16, b16) = sample_extract16(p, &acc);
+                return key_switch(p, &sk.ksk_a, &a16, b16);
+            }
+            // steady state: everything strictly before the last nonzero rotation
+            for i in fidx + 1..last_idx {
+                // SAFETY: i < last_idx < n; bsk holds n GGSW blocks.
+                let a_tilde = mod_switch(unsafe { *ct.a.get_unchecked(i) }, log2_2n);
+                if a_tilde == 0 {
+                    continue;
+                }
+                let rot = unsafe { sk.rot_tab.get_unchecked(a_tilde) };
+                let bsk_i = unsafe { sk.bsk.get_unchecked(i * ggsw_len..(i + 1) * ggsw_len) };
+                cmux_gen(bsk_i, &mut acc, rot, &mut ws, false, false);
+            }
+            // peeled last CMux (fused inverse + sample-extract)
+            {
+                let a_tilde = mod_switch(ct.a[last_idx], log2_2n);
+                let bsk_i = &sk.bsk[last_idx * ggsw_len..(last_idx + 1) * ggsw_len];
+                let rot = unsafe { sk.rot_tab.get_unchecked(a_tilde) };
+                cmux_gen(bsk_i, &mut acc, rot, &mut ws, false, true);
             }
             let b16 = ws.ext_out[6 * 256];
             return key_switch(p, &sk.ksk_a, &ws.ext_out[..6 * 256], b16);
