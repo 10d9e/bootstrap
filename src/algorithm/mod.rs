@@ -230,7 +230,8 @@ fn decompose(v: u64, l: usize, baselog: u32) -> [i64; MAX_L] {
 /// `mod_switch(x)` into `[0, 2N)` (round `x · 2N / q`).
 fn mod_switch(x: u64, log2_2n: u32) -> usize {
     let shift = 64 - log2_2n;
-    ((x.wrapping_add(1u64 << (shift - 1)) >> shift) as usize) & ((1 << log2_2n) - 1)
+    // any u64 >> shift is already < 2^log2_2n — the masking AND was a no-op
+    (x.wrapping_add(1u64 << (shift - 1)) >> shift) as usize
 }
 
 // ---------------------------------------------------------------------------
