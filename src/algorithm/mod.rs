@@ -294,7 +294,7 @@ pub fn params() -> Params {
     // optimum clearing the margin gate on BOTH FP paths (in-VM 3.7, native NEON 3.8
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
-        n: 572,           // LWE floor at σ=2^50.50 (128.2-bit): margin bought by the base-2 ks tail level
+        n: 571,           // LWE floor at σ=2^50.545 (≥128-bit): margin slack (3.9 in-VM) buys one more CMux off
         k: 6,
         poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
         pbs_l: 1,
@@ -306,7 +306,7 @@ pub fn params() -> Params {
                            // the 2^57 floor. ℓ=5 would flood (residual σ≈2^57); ℓ=6 is the
                            // noise-minimal corner and 40% less ks gas than ℓ=10.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
-        lwe_sigma: 2.0f64.powf(50.52),
+        lwe_sigma: 2.0f64.powf(50.545),
         glwe_sigma: 2.0f64.powf(25.30),
     }
 }
@@ -357,7 +357,7 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
     // uniform ±2^31, ≥20 bits under the noise floor once multiplied by the digits).
     // ksk row Gaussian: reduced so that Gaussian ⊕ u16-rounding ≈ the declared LWE
     // noise level (see lwe_encrypt_raw); √(2^(2·49.7) + 2^(2·50.29)) = 2^50.63 ≥ 2^50.52.
-    const KSK_SIGMA: f64 = 914514897390185.5; // 2^49.7
+    const KSK_SIGMA: f64 = 914514897390185.5; // 2^49.7: gauss ⊕ u16-rounding (2^50.29) = 2^50.63 ≥ the n=571 floor 2^50.545
     let n8 = (params.n + 7) / 8 * 8;
     let mut ksk_a = Vec::with_capacity(rows * n8 + rows);
     let coords_per_block = 16.min(glwe_flat.len());
@@ -420,7 +420,7 @@ const KS_SCHED: [(u32, u64, i64, u64); 6] = [
     (58, 3, 2, 1u64 << 58),
     (56, 3, 2, 1u64 << 56),
     (54, 3, 2, 1u64 << 54),
-    (53, 1, 1, 1u64 << 53),
+    (52, 3, 2, 1u64 << 52),
 ];
 
 /// Raw LWE encryption of a torus value `mu` under `key` (for the key-switch key), with
@@ -917,7 +917,7 @@ fn sample_extract16(p: &Params, glwe: &GlweAcc) -> (Vec<u16>, u16) {
 /// Key-switch offset constant in the q' = 2^16 domain: Σ_l center_l·2^(sh_l−48) plus
 /// the tail rounding term w_last/2 — centers every digit, rounds the kept window.
 const GKOFF16: u16 = {
-    let mut o = (KS_SCHED[5].3 >> 49) as u16; // w_last/2 in u16 units
+    let mut o = (KS_SCHED[5].3 >> 49) as u16; // w_last/2 in u16 units (2^(sh-1-48))
     let mut lev = 0;
     while lev < 6 {
         o = o.wrapping_add((KS_SCHED[lev].2 as u16) << (KS_SCHED[lev].0 - 48));
@@ -935,7 +935,7 @@ fn key_switch(p: &Params, ksk_a: &[u16], a16: &[u16], b16: u16) -> Lwe {
     {
         // Whole key-switch in one generated call: 96 blocks, in-kernel i16x8 digit
         // extraction (offset trick incl. the rounding term), i16x8 body tail.
-        if p.ks_l == 6 && p.n == 572 && a16.len() % 16 == 0 {
+        if p.ks_l == 6 && p.n == 571 && a16.len() % 16 == 0 {
             let mut ab = vec![0u16; n8 + 1];
             ab[n8] = b16;
             // SAFETY: shapes fixed above; ksk_a holds 96 blocks of [96·576 | 96].
