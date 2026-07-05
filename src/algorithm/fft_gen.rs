@@ -127206,7 +127206,7 @@ pub unsafe fn ks_all572_u16(ab: *mut u16, ksk: *const u16, a_ext: *const u16, ko
             v128_store(dp.add(16) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 10), m3), c2));
             v128_store(dp.add(24) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 8), m3), c2));
             v128_store(dp.add(32) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 6), m3), c2));
-            v128_store(dp.add(40) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 5), m1), c1));
+            v128_store(dp.add(40) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 4), m3), c2));
         }
         {
             let v = i16x8_add(v128_load(av.add(8) as *const v128), koffv);
@@ -127215,7 +127215,7 @@ pub unsafe fn ks_all572_u16(ab: *mut u16, ksk: *const u16, a_ext: *const u16, ko
             v128_store(dp.add(64) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 10), m3), c2));
             v128_store(dp.add(72) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 8), m3), c2));
             v128_store(dp.add(80) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 6), m3), c2));
-            v128_store(dp.add(88) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 5), m1), c1));
+            v128_store(dp.add(88) as *mut v128, i16x8_sub(v128_and(u16x8_shr(v, 4), m3), c2));
         }
         let d0 = i16x8_splat(d[0]);
         let d1 = i16x8_splat(d[8]);

@@ -695,7 +695,7 @@ KS_SCHED = [(62, 3, 2), (60, 3, 2), (58, 3, 2), (56, 3, 2), (54, 3, 2), (53, 1, 
 # key-switch runs mod 2^16: the extracted LWE and the ksk rows are centered-rounded
 # to u16 (the ksk rows carry a reduced Gaussian so total row noise stays at the
 # declared LWE level), and the MAC rides i16x8 — eight coordinates per instruction.
-KS_SCHED16 = [(14, 3, 2), (12, 3, 2), (10, 3, 2), (8, 3, 2), (6, 3, 2), (5, 1, 1)]
+KS_SCHED16 = [(14, 3, 2), (12, 3, 2), (10, 3, 2), (8, 3, 2), (6, 3, 2), (4, 3, 2)]
 
 def emit_ks_widen(n):
     """Unrolled u16 → u64<<48 widen of the key-switch output (the q' → q scale-back):
