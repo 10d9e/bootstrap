@@ -244848,16 +244848,10 @@ pub unsafe fn ks_all572_u16(ab: *mut u16, ksk: *const u16, a_ext: *const u16, ko
         bacc = i16x8_sub(bacc, i16x8_mul(v128_load(bv7.add(80) as *const v128), v128_load(ddp.add(752) as *const v128)));
         bacc = i16x8_sub(bacc, i16x8_mul(v128_load(bv7.add(88) as *const v128), v128_load(ddp.add(760) as *const v128)));
     }
-    let mut b = *ab.add(576);
-    b = b.wrapping_add(i16x8_extract_lane::<0>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<1>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<2>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<3>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<4>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<5>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<6>(bacc) as u16);
-    b = b.wrapping_add(i16x8_extract_lane::<7>(bacc) as u16);
-    *ab.add(576) = b;
+    let h1 = i16x8_add(bacc, i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7>(bacc, bacc));
+    let h2 = i16x8_add(h1, i8x16_shuffle::<4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11>(h1, h1));
+    let h3 = i16x8_add(h2, i8x16_shuffle::<2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13>(h2, h2));
+    *ab.add(576) = (*ab.add(576)).wrapping_add(i16x8_extract_lane::<0>(h3) as u16);
 }
 
 /// Unrolled widen of the ks output: out[i] = (ab[i] as u64) << 48, 576 coords —
