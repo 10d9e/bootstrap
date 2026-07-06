@@ -296,10 +296,13 @@ pub fn params() -> Params {
     // — n=592 reads 3.9 in-VM but 3.4 native, too tight for the wall-clock artifact).
     Params {
         n: 571,           // LWE floor at σ=2^50.545 (≥128-bit; n=570 reads 127.8 — dead)
-        k: 6,
-        poly: 256,         // GLWE dim k·N = 1536 — deep-σ regime that unlocks ℓ=1
+        k: 5,
+        poly: 256,         // GLWE dim k·N = 1280 at σ_glwe=2^32.1 — SAME ≥128-bit security
+                           // on the estimator curve; six columns match six P-cores exactly
+                           // (wall-clock branch: challenge margin gate waived by user)
         pbs_l: 1,
-        pbs_baselog: 22,   // single-level gadget: decomp residual meets the ks noise floor
+        pbs_baselog: 15,   // ℓ=1 at σ_glwe=2^32: bsk term ≈ 2^15·2^32 ≈ the old 2^22·2^25.3;
+                           // the residual lands near the ks floor (margin ~2.5-3, non-challenge)
         ks_l: 6,
         ks_baselog: 2,     // nominal; the real schedule is KS_SCHED (5×base-4 + base-2 tail)     // B=4 with ℓ=6: the ks noise is DOMINATED by the per-row key noise
                            // σ_ks = √(kN·ℓ·E[d²])·σ_lwe — every extra level adds row noise,
@@ -308,7 +311,7 @@ pub fn params() -> Params {
                            // noise-minimal corner and 40% less ks gas than ℓ=10.
         message_bits: 2,   // == REQUIRED_MESSAGE_BITS (boolean gate: 2 messages)
         lwe_sigma: 2.0f64.powf(50.545),
-        glwe_sigma: 2.0f64.powf(25.30),
+        glwe_sigma: 2.0f64.powf(32.10),
     }
 }
 
@@ -335,15 +338,16 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
 
     // Native: repack the bootstrap key into per-column slabs (see `ServerKey::bsk_cols`).
     #[cfg(not(target_arch = "wasm32"))]
-    let bsk_cols: Vec<f64> = if params.k + 1 == 7 && params.pbs_l == 1 {
+    let bsk_cols: Vec<f64> = if params.pbs_l == 1 {
+        let kp1 = params.k + 1;
         let m2 = 2 * fft.spectrum_len();
-        let mut cols = vec![0.0f64; 7 * params.n * 7 * m2];
+        let mut cols = vec![0.0f64; kp1 * params.n * kp1 * m2];
         for (i, g) in bsk.chunks_exact(ggsw_len).enumerate() {
-            for c in 0..7 {
-                let src_off = c * 7 * m2; // [oc][row] layout inside a GGSW block
-                let dst_off = ((c * params.n + i) * 7) * m2;
-                cols[dst_off..dst_off + 7 * m2]
-                    .copy_from_slice(&g[src_off..src_off + 7 * m2]);
+            for c in 0..kp1 {
+                let src_off = c * kp1 * m2; // [oc][row] layout inside a GGSW block
+                let dst_off = ((c * params.n + i) * kp1) * m2;
+                cols[dst_off..dst_off + kp1 * m2]
+                    .copy_from_slice(&g[src_off..src_off + kp1 * m2]);
             }
         }
         cols
@@ -1121,9 +1125,11 @@ mod native_mt {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const COMPS: [usize; 6] = [0, 1, 2, 3, 4, 5];
+    /// k=5/N=256: SIX static columns on SIX P-core workers — one produce, one
+    /// six-source MAC, one inverse per worker per step. No rotating column, no
+    /// helpers, no ownership asymmetry.
+    const KP1: usize = 6;
 
-    // ---- temporary profiling scaffold (BOOT_PROF=1), stripped before submission ----
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn tick() -> u64 {
@@ -1141,69 +1147,22 @@ mod native_mt {
         *ON.get_or_init(|| std::env::var_os("BOOT_PROF").is_some())
     }
 
-    /// Burst-prefetch one CMux's column slab (14 KB) into L2, one prfm per 128-B line.
-    #[inline(always)]
-    fn prefetch_burst(colrows: &[f64]) {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            let p = colrows.as_ptr() as *const u8;
-            let bytes = colrows.len() * 8;
-            let mut o = 0usize;
-            while o < bytes {
-                std::arch::asm!("prfm pldl2keep, [{0}]", in(reg) p.add(o), options(nostack, readonly));
-                o += 128;
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        let _ = colrows;
-    }
-
-    pub(super) struct SpinBarrier {
-        count: AtomicUsize,
-        gen: AtomicUsize,
-        n: usize,
-    }
-    impl SpinBarrier {
-        pub fn new(n: usize) -> Self {
-            SpinBarrier { count: AtomicUsize::new(0), gen: AtomicUsize::new(0), n }
-        }
-        #[inline]
-        pub fn wait(&self) {
-            let g = self.gen.load(Ordering::Relaxed);
-            if self.count.fetch_add(1, Ordering::AcqRel) + 1 == self.n {
-                self.count.store(0, Ordering::Relaxed);
-                self.gen.store(g.wrapping_add(1), Ordering::Release);
-            } else {
-                while self.gen.load(Ordering::Acquire) == g {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-    }
-
-    /// Raw shared views over the accumulator, spectra and scratch. SAFETY: the
-    /// phase/barrier protocol makes every mutable range exclusive to one worker.
     struct Shared {
-        acc_comps: [*mut f64; 7],
+        acc_comps: [*mut f64; KP1],
         comp_len: usize,
-        specs: *mut f64, // 2 parities × 7 slots × 2M (double-buffered)
+        specs: *mut f64, // 4 parities × KP1 slots × 2M
         m2: usize,
-        /// spec_gen[par][slot] = executed-step number whose spectrum is published
-        spec_gen: [[AtomicUsize; 7]; 4],
-        /// consumed[par][slot] = total consumption count (6 per publication)
-        consumed: [[AtomicUsize; 7]; 4],
-        /// fused tail: extracted a16 (kN) and per-worker key-switch partials
+        spec_gen: [[AtomicUsize; KP1]; 4],
+        consumed: [[AtomicUsize; KP1]; 4],
+        /// owner c sets comp_done[c] after its final inverse (tail ranges cross comps)
+        comp_done: [AtomicUsize; KP1],
         a16: *mut u16,
         ab_partials: *mut u16, // 6 × (n8 + 1)
         n8: usize,
         ks_l: usize,
         n_lwe: usize,
-        /// step number whose consume(6) (inverse into comp 6) has completed — the
-        /// rotating producer of spectrum 6 waits on this before reading comp 6.
-        comp6_gen: AtomicUsize,
     }
     unsafe impl Sync for Shared {}
-
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn rotate_extract_ks(
@@ -1218,32 +1177,35 @@ mod native_mt {
         base_f: f64,
     ) -> Lwe {
         let kp1 = p.k + 1;
-        debug_assert_eq!(kp1, 7);
+        debug_assert_eq!(kp1, KP1);
         let m2 = 2 * fft.spectrum_len();
         let comp_len = p.poly;
         let mut comps: Vec<*mut f64> = (0..kp1).map(|i| acc.comp_mut(i).as_mut_ptr()).collect();
-        const Z: AtomicUsize = AtomicUsize::new(0);
         let kn = p.k * p.poly;
         let n8 = (p.n + 7) / 8 * 8;
         let mut a16 = vec![0u16; kn];
         let mut ab_partials = vec![0u16; 6 * (n8 + 1)];
+        const ZR: [AtomicUsize; KP1] = [
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ];
+        let mut acc_arr: [*mut f64; KP1] = [std::ptr::null_mut(); KP1];
+        acc_arr.copy_from_slice(&comps);
         let shared = Shared {
-            acc_comps: [comps[0], comps[1], comps[2], comps[3], comps[4], comps[5], comps[6]],
+            acc_comps: acc_arr,
             comp_len,
             specs: specs.as_mut_ptr(),
             m2,
-            spec_gen: [[Z; 7], [Z; 7], [Z; 7], [Z; 7]],
-            consumed: [[Z; 7], [Z; 7], [Z; 7], [Z; 7]],
+            spec_gen: [ZR, ZR, ZR, ZR],
+            consumed: [ZR, ZR, ZR, ZR],
+            comp_done: ZR,
             a16: a16.as_mut_ptr(),
             ab_partials: ab_partials.as_mut_ptr(),
             n8,
             ks_l: p.ks_l,
             n_lwe: p.n,
-            comp6_gen: AtomicUsize::new(0),
         };
         comps.clear();
-        // Compact nonzero-rotation list: kills the per-step skip branch and hands each
-        // worker the NEXT CMux index for free (prefetch).
         let nz: Vec<(u32, u16)> = rots
             .iter()
             .enumerate()
@@ -1258,11 +1220,9 @@ mod native_mt {
             let shared = &shared;
 
             let worker = move |t: usize| {
-                // per-worker scratch
                 let mut digits = vec![0.0f64; shared.comp_len];
                 let my_fft = &pool.0[t];
                 let mut acc_col = vec![0.0f64; shared.m2];
-                // prof: [gate_wait, produce, spec_wait, mac, inv, tail]
                 let mut prof = [0u64; 6];
                 let pon = prof_on();
                 macro_rules! pt {
@@ -1277,64 +1237,24 @@ mod native_mt {
                         }
                     }};
                 }
-                // Pipelined dataflow: no phase barriers. A worker publishes its
-                // spectrum with a Release store of the step number, consumes the
-                // other six as they become ready (usually without spinning), and a
-                // writer re-uses a (double-buffered) slot only after all six readers
-                // of its previous publication have signed off — the compute overlaps
-                // the DRAM-bound bootstrap-key streams instead of alternating.
-                //
-                // Component 6's ownership ROTATES (step % 6): the seventh column's
-                // produce+consume lands on a different worker each step instead of
-                // permanently doubling worker 0 — the per-step critical path drops
-                // from 2 columns to 7/6. Columns 0–5 stay affine to their workers
-                // (cache affinity); only the seventh's slab read rotates. FP order
-                // is keyed on the COLUMN (not the worker), so results are
-                // bit-identical to the static assignment.
                 for (si, &(iu, r16)) in nz.iter().enumerate() {
                     let i = iu as usize;
                     let r = r16 as usize;
                     let step = si + 1;
                     let par = step & 3;
                     let first = si == 0;
-                    let own6 = si % 6 == t;
-                    let prior = (step - 1) / 4; // times this parity slot was written before
+                    let prior = (step - 1) / 4;
                     unsafe {
-                        let colbase = ((t * shared.n_lwe + i) * 7) * shared.m2;
-                        let colbase6 = ((6 * shared.n_lwe + i) * 7) * shared.m2;
-                        let sl = 7 * shared.m2;
-                        // ---- produce the ROTATING spectrum FIRST (comp 6): the whole
-                        // pipeline's suffix waits on the owner's second publication, so
-                        // spec 6 goes out at ~one-FFT latency and the owner's STATIC
-                        // spectrum becomes the (single-row) suffix instead ----
-                        if own6 {
-                            pt!(0, while shared.consumed[par][6].load(Ordering::Acquire) < 5 * prior {
-                                std::hint::spin_loop();
-                            });
-                            // comp 6 must carry the previous step's inverse (another worker)
-                            pt!(0, while shared.comp6_gen.load(Ordering::Acquire) != step - 1 {
-                                std::hint::spin_loop();
-                            });
-                            let comp = std::slice::from_raw_parts(shared.acc_comps[6], shared.comp_len);
-                            let spec6 = std::slice::from_raw_parts_mut(
-                                shared.specs.add((par * 7 + 6) * shared.m2),
-                                shared.m2,
-                            );
-                            pt!(1, {
-                                decompose_rot_diff(comp, r, base_f, &mut digits);
-                                my_fft.forward_digits_into(&digits, spec6);
-                            });
-                            shared.spec_gen[par][6].store(step, Ordering::Release);
-                        }
-                        // ---- produce my static spectrum (comp t) ----
+                        let sl = KP1 * shared.m2;
+                        // ---- produce my spectrum ----
                         pt!(0, while shared.consumed[par][t].load(Ordering::Acquire) < 5 * prior {
                             std::hint::spin_loop();
                         });
                         let spec_t = std::slice::from_raw_parts_mut(
-                            shared.specs.add((par * 7 + t) * shared.m2),
+                            shared.specs.add((par * KP1 + t) * shared.m2),
                             shared.m2,
                         );
-                        if first {
+                        if first && t < 5 {
                             // mask components are conceptually all-zero on the first CMux
                             spec_t.iter_mut().for_each(|x| *x = 0.0);
                         } else {
@@ -1345,164 +1265,80 @@ mod native_mt {
                             });
                         }
                         shared.spec_gen[par][t].store(step, Ordering::Release);
-                        // ---- touch-prefetch next step's slab(s) while the other
-                        // spectra land (fills THIS core's L2 during otherwise idle
-                        // spin time; unlike prfm hints, loads cannot be dropped) ----
-                        if let Some(&(niu, _)) = nz.get(si + 1) {
-                            let ni = niu as usize;
-                            let mut sink = 0.0f64;
-                            let nb = ((t * shared.n_lwe + ni) * 7) * shared.m2;
-                            let mut o = 0usize;
-                            while o < sl {
-                                sink += *bsk_cols.get_unchecked(nb + o);
-                                o += 16;
-                            }
-                            if (si + 1) % 6 == t {
-                                let nb6 = ((6 * shared.n_lwe + ni) * 7) * shared.m2;
-                                let mut o = 0usize;
-                                while o < sl {
-                                    sink += *bsk_cols.get_unchecked(nb6 + o);
-                                    o += 16;
-                                }
-                            }
-                            std::hint::black_box(sink);
-                        }
-                        // ---- consume all 7 spectra into my output column(s) ----
-                        let my_cols: &[usize] = if own6 { &[6, 0] } else { &[0] };
-                        for &cc in my_cols {
-                            let c = if cc == 6 { 6 } else { t };
-                            let colbase = if c == 6 { colbase6 } else { colbase };
-                            let colrows = &bsk_cols[colbase..colbase + 7 * shared.m2];
-                            if first {
-                                // only src 6 contributes on the first CMux
-                                acc_col.iter_mut().for_each(|x| *x = 0.0);
-                                pt!(2, while shared.spec_gen[par][6].load(Ordering::Acquire) != step {
-                                    std::hint::spin_loop();
-                                });
-                                let spec = std::slice::from_raw_parts(
-                                    shared.specs.add((par * 7 + 6) * shared.m2),
-                                    shared.m2,
-                                );
-                                pt!(3, fma(&mut acc_col, spec, &colrows[6 * shared.m2..7 * shared.m2]));
-                            } else {
-                                // Wall-clock order (bit-exactness waived): spec 6 is
-                                // published FIRST by the owner, so the prefix is
-                                // [6, five statics ≠ owner-static] — all early — and the
-                                // suffix is the owner's LATE static spectrum alone (one
-                                // row). The spine sheds one full forward latency.
-                                let ow = si % 6; // the owner's static component
-                                let mut pairs: [(*const f64, *const f64); 7] =
-                                    [(std::ptr::null(), std::ptr::null()); 7];
-                                let mut order: [usize; 7] = [6, 0, 0, 0, 0, 0, ow];
-                                let mut oi = 1;
-                                for s in 0..6usize {
-                                    if s != ow {
-                                        order[oi] = s;
-                                        oi += 1;
+                        // ---- consume my column ----
+                        let colbase = ((t * shared.n_lwe + i) * KP1) * shared.m2;
+                        let colrows = &bsk_cols[colbase..colbase + sl];
+                        if first {
+                            // only src 5 (the body) contributes on the first CMux
+                            acc_col.iter_mut().for_each(|x| *x = 0.0);
+                            pt!(2, while shared.spec_gen[par][5].load(Ordering::Acquire) != step {
+                                std::hint::spin_loop();
+                            });
+                            let spec = std::slice::from_raw_parts(
+                                shared.specs.add((par * KP1 + 5) * shared.m2),
+                                shared.m2,
+                            );
+                            pt!(3, fma(&mut acc_col, spec, &colrows[5 * shared.m2..6 * shared.m2]));
+                        } else {
+                            let mut pairs: [(*const f64, *const f64); KP1] =
+                                [(std::ptr::null(), std::ptr::null()); KP1];
+                            let mut tcur = 0usize;
+                            let tend = sl;
+                            let mut tsink = 0.0f64;
+                            for k in 0..KP1 {
+                                let src = (t + k) % KP1;
+                                pt!(2, while shared.spec_gen[par][src].load(Ordering::Acquire) != step {
+                                    if tcur < tend {
+                                        tsink += *colrows.get_unchecked(tcur);
+                                        tcur += 16;
+                                    } else {
+                                        std::hint::spin_loop();
                                     }
-                                }
-                                let mut tcur = 0usize;
-                                let tend = 7 * shared.m2;
-                                let mut tsink = 0.0f64;
-                                for k in 0..7usize {
-                                    let src = order[k];
-                                    pt!(2, while shared.spec_gen[par][src].load(Ordering::Acquire) != step {
-                                        if tcur < tend {
-                                            tsink += *colrows.get_unchecked(tcur);
-                                            tcur += 16;
-                                        } else {
-                                            std::hint::spin_loop();
-                                        }
-                                    });
-                                    let _ = tend;
-                                    let sp = shared.specs.add((par * 7 + src) * shared.m2) as *const f64;
-                                    // pull the freshly-published (dirty, remote) spectrum
-                                    // lines into this core now — the MAC then reads them
-                                    // shared instead of paying first-reader latency inside
-                                    // its load stream (measured −40µs)
+                                });
+                                let sp = shared.specs.add((par * KP1 + src) * shared.m2) as *const f64;
+                                // eager pull of the freshly-published remote spectrum
+                                if src != t {
                                     let mut so = 0usize;
                                     while so < shared.m2 {
                                         tsink += *sp.add(so);
                                         so += 16;
                                     }
-                                    pairs[k] = (sp, colrows.as_ptr().add(src * shared.m2));
-                                    if k + 1 == 6 {
-                                        pt!(3, fft::fma7_set(&mut acc_col, &pairs[..6], true));
-                                    }
                                 }
-                                std::hint::black_box(tsink);
-                                pt!(3, fft::fma7_set(&mut acc_col, &pairs[6..], false));
+                                pairs[k] = (sp, colrows.as_ptr().add(src * shared.m2));
                             }
-                            let comp = std::slice::from_raw_parts_mut(shared.acc_comps[c], shared.comp_len);
-                            pt!(4, my_fft.inverse_add_into(&acc_col, comp));
-                            if c == 6 {
-                                shared.comp6_gen.store(step, Ordering::Release);
-                            }
+                            std::hint::black_box(tsink);
+                            pt!(3, fft::fma7_set(&mut acc_col, &pairs, true));
                         }
-                        // sign off consumption (once per slot read; own slots included
-                        // via the same counters read by the other six workers)
-                        for src in 0..7usize {
-                            if src == t || (src == 6 && own6) {
-                                continue; // writer does not count itself
+                        let comp = std::slice::from_raw_parts_mut(shared.acc_comps[t], shared.comp_len);
+                        pt!(4, my_fft.inverse_add_into(&acc_col, comp));
+                        // ---- sign off ----
+                        for src in 0..KP1 {
+                            if src == t {
+                                continue;
                             }
                             shared.consumed[par][src].fetch_add(1, Ordering::Release);
                         }
                     }
                 }
-                // ---- fused tail: extract my component, key-switch my 16 blocks ----
+                shared.comp_done[t].store(1, Ordering::Release);
+                // ---- fused tail: extract + key-switch my coordinate range ----
                 let t_tail = if pon { tick() } else { 0 };
-                unsafe {
-                    let n = shared.comp_len;
-                    let m = std::slice::from_raw_parts(shared.acc_comps[COMPS[t]], n);
-                    let a = std::slice::from_raw_parts_mut(shared.a16.add(COMPS[t] * n), n);
-                    a[0] = torus_u16(m[0]);
-                    for j in 1..n {
-                        a[j] = torus_u16(-m[n - j]);
-                    }
-                    // key-switch coords [256t, 256(t+1)) — exactly my own extract range
-                    let n8 = shared.n8;
-                    let ab = std::slice::from_raw_parts_mut(
-                        shared.ab_partials.add(t * (n8 + 1)),
-                        n8 + 1,
-                    );
-                    let cpb = 16usize;
-                    let bstride = cpb * shared.ks_l * n8 + cpb * shared.ks_l;
-                    let mut b_par = 0u16;
-                    for (jj, &aj) in a.iter().enumerate() {
-                        let j = COMPS[t] * n + jj;
-                        let v = aj.wrapping_add(GKOFF16);
-                        for lev in 0..shared.ks_l {
-                            let (sh, mask_, center, _) = KS_SCHED[lev];
-                            let d = (((v >> (sh - 48)) & mask_ as u16) as i32) - center as i32;
-                            if d == 0 {
-                                continue;
-                            }
-                            let (g, c) = (j / cpb, j % cpb);
-                            let boff = g * bstride + cpb * shared.ks_l * n8 + 8 * ((c / 8) * shared.ks_l + lev) + c % 8;
-                            b_par = b_par.wrapping_sub((d as u16).wrapping_mul(ksk_a[boff]));
-                            let off = g * bstride + (c * shared.ks_l + lev) * n8;
-                            ks_row_mac16(&mut ab[..n8], &ksk_a[off..off + n8], d as u16);
-                        }
-                    }
-                    ab[n8] = b_par;
-                }
+                tail(shared, ksk_a, t);
                 if pon {
                     prof[5] = tick().wrapping_sub(t_tail);
-                    let us = |v: u64| v as f64 / 24.0; // 24 MHz CNTVCT
+                    let us = |v: u64| v as f64 / 24.0;
                     eprintln!(
                         "prof w{t}: gate {:7.1}us  fwd {:7.1}us  wait {:7.1}us  mac {:7.1}us  inv {:7.1}us  tail {:7.1}us",
                         us(prof[0]), us(prof[1]), us(prof[2]), us(prof[3]), us(prof[4]), us(prof[5])
                     );
                 }
             };
-            // 6 workers on the 6 P-cores (M-series): worker 0 owns components 0 and 6
-            // via the two-slot assignment below; an E-core straggler would otherwise
-            // gate every barrier.
             for t in 1..6 {
                 scope.spawn(move || worker(t));
             }
             worker(0);
         });
+
         // body read-out + partial reduction + widen (serial, ~10 us)
         let b16_body = torus_u16(acc.comp(p.k)[0]);
         let mut ab = vec![0u16; n8 + 1];
@@ -1518,6 +1354,55 @@ mod native_mt {
             *dst = (x as u64) << 48;
         }
         Lwe { a, b }
+    }
+
+    /// Tail: kn = 5·256 = 1280 coordinates; worker w takes coords
+    /// [ceil-split ranges]; a range may cross component boundaries, so the owning
+    /// component is derived per coordinate and its completion flag awaited.
+    fn tail(shared: &Shared, ksk_a: &[u16], w: usize) {
+        unsafe {
+            let n = shared.comp_len; // 256
+            let n8 = shared.n8;
+            let kn = 5 * n; // mask coordinates only
+            let lo = kn * w / 6;
+            let hi = kn * (w + 1) / 6;
+            let ab = std::slice::from_raw_parts_mut(shared.ab_partials.add(w * (n8 + 1)), n8 + 1);
+            let cpb = 16usize;
+            let bstride = cpb * shared.ks_l * n8 + cpb * shared.ks_l;
+            let mut b_par = 0u16;
+            let mut cprev = usize::MAX;
+            for j in lo..hi {
+                let c = j / n;
+                if c != cprev {
+                    while shared.comp_done[c].load(Ordering::Acquire) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    cprev = c;
+                }
+                let m = std::slice::from_raw_parts(shared.acc_comps[c], n);
+                let jj = j - c * n;
+                let aj = if jj == 0 {
+                    torus_u16(m[0])
+                } else {
+                    torus_u16(-m[n - jj])
+                };
+                *shared.a16.add(j) = aj;
+                let v = aj.wrapping_add(GKOFF16);
+                for lev in 0..shared.ks_l {
+                    let (sh, mask_, center, _) = KS_SCHED[lev];
+                    let d = (((v >> (sh - 48)) & mask_ as u16) as i32) - center as i32;
+                    if d == 0 {
+                        continue;
+                    }
+                    let (g, cc) = (j / cpb, j % cpb);
+                    let boff = g * bstride + cpb * shared.ks_l * n8 + 8 * ((cc / 8) * shared.ks_l + lev) + cc % 8;
+                    b_par = b_par.wrapping_sub((d as u16).wrapping_mul(ksk_a[boff]));
+                    let off = g * bstride + (cc * shared.ks_l + lev) * n8;
+                    ks_row_mac16(&mut ab[..n8], &ksk_a[off..off + n8], d as u16);
+                }
+            }
+            ab[n8] = b_par;
+        }
     }
 }
 
@@ -1546,12 +1431,12 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
     let mut ws = FftWs::new(p, fft.spectrum_len());
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if p.k + 1 == 7 && p.pbs_l == 1 {
-            // Native: 7-worker threaded rotation (one component per worker; the
-            // scored wasm path is single-threaded and unaffected).
+        if p.k + 1 == 6 && p.pbs_l == 1 {
+            // Native: SIX workers, SIX static columns — one produce + one MAC + one
+            // inverse per worker per step, no rotating column, no helpers.
             let rots: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
             let base_f = (1u64 << p.pbs_baselog) as f64;
-            let mut specs = vec![0.0f64; 4 * 7 * 2 * fft.spectrum_len()];
+            let mut specs = vec![0.0f64; 4 * 6 * 2 * fft.spectrum_len()];
             return native_mt::rotate_extract_ks(
                 p, fft, &sk.fft_pool, &sk.bsk_cols, &sk.ksk_a, &rots, &mut acc, &mut specs, base_f,
             );
