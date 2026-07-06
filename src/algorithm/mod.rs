@@ -1303,27 +1303,10 @@ mod native_mt {
                         let colbase = ((t * shared.n_lwe + i) * 7) * shared.m2;
                         let colbase6 = ((6 * shared.n_lwe + i) * 7) * shared.m2;
                         let sl = 7 * shared.m2;
-                        // ---- produce my static spectrum (comp t) ----
-                        // slot reuse gate: 5 non-writer readers sign each publication off
-                        pt!(0, while shared.consumed[par][t].load(Ordering::Acquire) < 5 * prior {
-                            std::hint::spin_loop();
-                        });
-                        let spec_t = std::slice::from_raw_parts_mut(
-                            shared.specs.add((par * 7 + t) * shared.m2),
-                            shared.m2,
-                        );
-                        if first {
-                            // mask components are conceptually all-zero on the first CMux
-                            spec_t.iter_mut().for_each(|x| *x = 0.0);
-                        } else {
-                            let comp = std::slice::from_raw_parts(shared.acc_comps[t], shared.comp_len);
-                            pt!(1, {
-                                decompose_rot_diff(comp, r, base_f, &mut digits);
-                                my_fft.forward_digits_into(&digits, spec_t);
-                            });
-                        }
-                        shared.spec_gen[par][t].store(step, Ordering::Release);
-                        // ---- produce the rotating spectrum (comp 6) ----
+                        // ---- produce the ROTATING spectrum FIRST (comp 6): the whole
+                        // pipeline's suffix waits on the owner's second publication, so
+                        // spec 6 goes out at ~one-FFT latency and the owner's STATIC
+                        // spectrum becomes the (single-row) suffix instead ----
                         if own6 {
                             pt!(0, while shared.consumed[par][6].load(Ordering::Acquire) < 5 * prior {
                                 std::hint::spin_loop();
@@ -1343,6 +1326,25 @@ mod native_mt {
                             });
                             shared.spec_gen[par][6].store(step, Ordering::Release);
                         }
+                        // ---- produce my static spectrum (comp t) ----
+                        pt!(0, while shared.consumed[par][t].load(Ordering::Acquire) < 5 * prior {
+                            std::hint::spin_loop();
+                        });
+                        let spec_t = std::slice::from_raw_parts_mut(
+                            shared.specs.add((par * 7 + t) * shared.m2),
+                            shared.m2,
+                        );
+                        if first {
+                            // mask components are conceptually all-zero on the first CMux
+                            spec_t.iter_mut().for_each(|x| *x = 0.0);
+                        } else {
+                            let comp = std::slice::from_raw_parts(shared.acc_comps[t], shared.comp_len);
+                            pt!(1, {
+                                decompose_rot_diff(comp, r, base_f, &mut digits);
+                                my_fft.forward_digits_into(&digits, spec_t);
+                            });
+                        }
+                        shared.spec_gen[par][t].store(step, Ordering::Release);
                         // ---- touch-prefetch next step's slab(s) while the other
                         // spectra land (fills THIS core's L2 during otherwise idle
                         // spin time; unlike prfm hints, loads cannot be dropped) ----
@@ -1383,22 +1385,27 @@ mod native_mt {
                                 );
                                 pt!(3, fma(&mut acc_col, spec, &colrows[6 * shared.m2..7 * shared.m2]));
                             } else {
-                                // FP order keyed on the column: col c<6 uses (c+k)%7,
-                                // col 6 uses 0..6 — exactly the historical sequences.
+                                // Wall-clock order (bit-exactness waived): spec 6 is
+                                // published FIRST by the owner, so the prefix is
+                                // [6, five statics ≠ owner-static] — all early — and the
+                                // suffix is the owner's LATE static spectrum alone (one
+                                // row). The spine sheds one full forward latency.
+                                let ow = si % 6; // the owner's static component
                                 let mut pairs: [(*const f64, *const f64); 7] =
                                     [(std::ptr::null(), std::ptr::null()); 7];
-                                // src 6 (the rotating spectrum, published second by its
-                                // owner) sits at FIXED position p6 in the column's FP
-                                // order. Run the MAC prefix on the early static spectra
-                                // first; only the suffix waits for spec 6 — the column's
-                                // memory streaming overlaps the owner's second forward.
-                                // Split fma calls are bit-identical to the fused chain.
-                                let p6 = if c == 6 { 6 } else { 6 - c };
+                                let mut order: [usize; 7] = [6, 0, 0, 0, 0, 0, ow];
+                                let mut oi = 1;
+                                for s in 0..6usize {
+                                    if s != ow {
+                                        order[oi] = s;
+                                        oi += 1;
+                                    }
+                                }
                                 let mut tcur = 0usize;
                                 let tend = 7 * shared.m2;
                                 let mut tsink = 0.0f64;
                                 for k in 0..7usize {
-                                    let src = if c == 6 { k } else { (c + k) % 7 };
+                                    let src = order[k];
                                     pt!(2, while shared.spec_gen[par][src].load(Ordering::Acquire) != step {
                                         if tcur < tend {
                                             tsink += *colrows.get_unchecked(tcur);
@@ -1407,16 +1414,24 @@ mod native_mt {
                                             std::hint::spin_loop();
                                         }
                                     });
-                                    pairs[k] = (
-                                        shared.specs.add((par * 7 + src) * shared.m2) as *const f64,
-                                        colrows.as_ptr().add(src * shared.m2),
-                                    );
-                                    if k + 1 == p6 {
-                                        pt!(3, fft::fma7_set(&mut acc_col, &pairs[..p6], true));
+                                    let _ = tend;
+                                    let sp = shared.specs.add((par * 7 + src) * shared.m2) as *const f64;
+                                    // pull the freshly-published (dirty, remote) spectrum
+                                    // lines into this core now — the MAC then reads them
+                                    // shared instead of paying first-reader latency inside
+                                    // its load stream (measured −40µs)
+                                    let mut so = 0usize;
+                                    while so < shared.m2 {
+                                        tsink += *sp.add(so);
+                                        so += 16;
+                                    }
+                                    pairs[k] = (sp, colrows.as_ptr().add(src * shared.m2));
+                                    if k + 1 == 6 {
+                                        pt!(3, fft::fma7_set(&mut acc_col, &pairs[..6], true));
                                     }
                                 }
                                 std::hint::black_box(tsink);
-                                pt!(3, fft::fma7_set(&mut acc_col, &pairs[p6..], false));
+                                pt!(3, fft::fma7_set(&mut acc_col, &pairs[6..], false));
                             }
                             let comp = std::slice::from_raw_parts_mut(shared.acc_comps[c], shared.comp_len);
                             pt!(4, my_fft.inverse_add_into(&acc_col, comp));
