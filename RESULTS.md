@@ -22,7 +22,7 @@ reproducible on every machine — local and CI agree exactly.
 > **4-message** spec (`message_bits = 3`, a tighter noise budget); they predate gas scoring and
 > are listed without a SCORE (historical wall-clock in the note).
 
-**Current record: 107364468** (@10d9e, entry 0062)
+**Current record: 107364441** (@10d9e, entry 0063)
 
 | # | date | author | SCORE | spec | commit | entry | note |
 |---|------|--------|-------|------|--------|-------|------|
@@ -89,3 +89,4 @@ reproducible on every machine — local and CI agree exactly.
 | 0060 | 2026-07-05 | @10d9e | 107688694 | -183340 (new record) | `e045acf` | [0060](history/entries/0060--10d9e.md) | Two coupled parameter moves that convert noise-budget slack into one fewer exter… |
 | 0061 | 2026-07-05 | @10d9e | 107390445 | -298249 (new record) | `c17b42a` | [0061](history/entries/0061--10d9e.md) | Three couplings on the specialized rotation loop. (1) The first-CMux forward pai… |
 | 0062 | 2026-07-05 | @10d9e | 107364468 | -25977 (new record) | `c88df60` | [0062](history/entries/0062--10d9e.md) | The whole-key-switch kernel processed its 96 coordinate-blocks one at a time: ev… |
+| 0063 | 2026-07-06 | @10d9e | 107364441 | -27 (new record) | `0e6de32` | [0063](history/entries/0063--10d9e.md) | Two micro-eliminations in the key-switch tail. (1) The b accumulator's horizonta… |
