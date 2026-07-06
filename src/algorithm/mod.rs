@@ -1305,9 +1305,17 @@ mod native_mt {
                                     }
                                 }
                                 pairs[k] = (sp, colrows.as_ptr().add(src * shared.m2));
+                                // incremental MAC: fire each 2-pair chunk as soon as
+                                // its spectra are in — the remaining waits overlap the
+                                // multiply instead of preceding it
+                                if k == 1 {
+                                    pt!(3, fft::fma7_set(&mut acc_col, &pairs[..2], true));
+                                } else if k >= 2 && k < 5 {
+                                    pt!(3, fft::fma7_set(&mut acc_col, &pairs[k..k + 1], false));
+                                }
                             }
                             std::hint::black_box(tsink);
-                            pt!(3, fft::fma7_set(&mut acc_col, &pairs, true));
+                            pt!(3, fft::fma7_set(&mut acc_col, &pairs[5..], false));
                         }
                         let comp = std::slice::from_raw_parts_mut(shared.acc_comps[t], shared.comp_len);
                         pt!(4, my_fft.inverse_add_into(&acc_col, comp));
