@@ -260,6 +260,9 @@ pub struct ServerKey {
     /// Built untimed in keygen; empty on wasm (the scored path is untouched).
     #[cfg(not(target_arch = "wasm32"))]
     bsk_cols: Vec<f64>,
+    /// GINX 2-bit-group bootstrap key (native wall-clock path), see keygen.
+    #[cfg(not(target_arch = "wasm32"))]
+    bsk_ginx: Vec<f64>,
     /// Key-switch key **mod 2^16**, block layout: per 16-coordinate block,
     /// [96 a-rows (each zero-padded to n8 = 8⌈n/8⌉) | 96 b values oct-major].
     /// The whole key-switch runs in q' = 2^32: the centered rounding residuals of the
@@ -355,6 +358,35 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         Vec::new()
     };
 
+    // GINX 2-bit grouping key: per secret-bit pair (s1, s2), GGSWs of u = s1(1−s2),
+    // v = s2(1−s1), w = s1·s2 (exactly one selects X^{a1}, X^{a2}, X^{a1+a2}; the
+    // odd last bit forms a degenerate group u = s_last, v = w = 0). Layout: per
+    // column c, per group g, the three products' column-c rows CONTIGUOUS.
+    #[cfg(not(target_arch = "wasm32"))]
+    let bsk_ginx: Vec<f64> = if params.pbs_l == 1 {
+        let kp1 = params.k + 1;
+        let m2 = 2 * fft.spectrum_len();
+        let groups = params.n / 2 + (params.n & 1);
+        let mut cols = vec![0.0f64; kp1 * groups * 3 * kp1 * m2];
+        for g in 0..groups {
+            let s1 = sk.lwe[2 * g];
+            let s2 = if 2 * g + 1 < params.n { sk.lwe[2 * g + 1] } else { 0 };
+            let bits = [s1 & (1 - s2), s2 & (1 - s1), s1 & s2];
+            for (pidx, &bit) in bits.iter().enumerate() {
+                let gg = ggsw_encrypt_scalar(&params, &fft, &glwe_key, bit, &mut rng);
+                for c in 0..kp1 {
+                    let src_off = c * kp1 * m2;
+                    let dst_off = (((c * groups + g) * 3 + pidx) * kp1) * m2;
+                    cols[dst_off..dst_off + kp1 * m2]
+                        .copy_from_slice(&gg.rows[src_off..src_off + kp1 * m2]);
+                }
+            }
+        }
+        cols
+    } else {
+        Vec::new()
+    };
+
     let rows = glwe_flat.len() * params.ks_l;
     // Block layout for the whole-key-switch kernel, all mod 2^32: per 16-coordinate
     // block, [96 a-rows (zero-padded to n4 each) | 96 b values in quad-major order] —
@@ -408,6 +440,8 @@ pub fn keygen(sk: &SecretKey, seed: u64) -> ServerKey {
         fft_pool: FftPool((0..params.k + 1).map(|_| NegacyclicFft::new(n)).collect()),
         #[cfg(not(target_arch = "wasm32"))]
         bsk_cols,
+        #[cfg(not(target_arch = "wasm32"))]
+        bsk_ginx,
         fft,
         bsk,
         ksk_a,
@@ -1414,6 +1448,254 @@ mod native_mt {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_ginx {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// GINX 2-bit groups at k=5/N=256: per group, worker w produces the THREE
+    /// rotation spectra of ITS OWN component (thread-hot, zero cross-core produce
+    /// dependencies), then MACs its column over all 18 (product, source) pairs and
+    /// runs one summed inverse. 286 groups replace 571 serial steps.
+    const KP1: usize = 6;
+    const SLOTS: usize = 18; // slot f = src*3 + p
+
+    pub(super) fn ginx_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("GINX").is_some())
+    }
+
+    struct Shared {
+        acc_comps: [*mut f64; KP1],
+        comp_len: usize,
+        specs: *mut f64, // 2 parities × SLOTS × 2M
+        m2: usize,
+        spec_gen: [[AtomicUsize; SLOTS]; 2],
+        consumed: [[AtomicUsize; SLOTS]; 2],
+        /// set once by worker c after its final inverse (tail sync)
+        comp_done: [AtomicUsize; KP1],
+        a16: *mut u16,
+        ab_partials: *mut u16,
+        n8: usize,
+        ks_l: usize,
+        groups: usize,
+    }
+    unsafe impl Sync for Shared {}
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rotate_extract_ks(
+        p: &Params,
+        fft: &NegacyclicFft,
+        pool: &FftPool,
+        bsk_ginx: &[f64],
+        ksk_a: &[u16],
+        grots: &[[u16; 3]],
+        acc: &mut GlweAcc,
+        specs: &mut [f64],
+        base_f: f64,
+    ) -> Lwe {
+        let kp1 = p.k + 1;
+        debug_assert_eq!(kp1, KP1);
+        let m2 = 2 * fft.spectrum_len();
+        let comp_len = p.poly;
+        let groups = grots.len();
+        let mut comps: Vec<*mut f64> = (0..kp1).map(|i| acc.comp_mut(i).as_mut_ptr()).collect();
+        let kn = p.k * p.poly;
+        let n8 = (p.n + 7) / 8 * 8;
+        let mut a16 = vec![0u16; kn];
+        let mut ab_partials = vec![0u16; 6 * (n8 + 1)];
+        const Z6: [AtomicUsize; KP1] = [
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ];
+        const Z18: [AtomicUsize; SLOTS] = [
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ];
+        let mut acc_arr: [*mut f64; KP1] = [std::ptr::null_mut(); KP1];
+        acc_arr.copy_from_slice(&comps);
+        let shared = Shared {
+            acc_comps: acc_arr,
+            comp_len,
+            specs: specs.as_mut_ptr(),
+            m2,
+            spec_gen: [Z18, Z18],
+            consumed: [Z18, Z18],
+            comp_done: Z6,
+            a16: a16.as_mut_ptr(),
+            ab_partials: ab_partials.as_mut_ptr(),
+            n8,
+            ks_l: p.ks_l,
+            groups,
+        };
+        comps.clear();
+
+        let _ = fft;
+        std::thread::scope(|scope| {
+            let pool = &*pool;
+            let shared = &shared;
+
+            let worker = move |t: usize| {
+                let mut digits = vec![0.0f64; shared.comp_len];
+                let my_fft = &pool.0[t];
+                let mut acc_col = vec![0.0f64; shared.m2];
+                for gi in 0..shared.groups {
+                    let step = gi + 1;
+                    let par = step & 1;
+                    let first = gi == 0;
+                    let prior = (step - 1) / 2;
+                    unsafe {
+                        let sl3 = 3 * KP1 * shared.m2;
+                        // ---- produce the three rotation spectra of MY component ----
+                        for pidx in 0..3usize {
+                            let f = t * 3 + pidx;
+                            while shared.consumed[par][f].load(Ordering::Acquire) < 5 * prior {
+                                std::hint::spin_loop();
+                            }
+                            let r = grots[gi][pidx] as usize;
+                            let spec_f = std::slice::from_raw_parts_mut(
+                                shared.specs.add((par * SLOTS + f) * shared.m2),
+                                shared.m2,
+                            );
+                            if r == 0 || (first && t < 5) {
+                                spec_f.iter_mut().for_each(|x| *x = 0.0);
+                            } else {
+                                let comp = std::slice::from_raw_parts(shared.acc_comps[t], shared.comp_len);
+                                decompose_rot_diff(comp, r, base_f, &mut digits);
+                                my_fft.forward_digits_into(&digits, spec_f);
+                            }
+                            shared.spec_gen[par][f].store(step, Ordering::Release);
+                        }
+                        // ---- MAC my column over all 18 pairs (incremental) ----
+                        let colbase = ((t * shared.groups + gi) * 3 * KP1) * shared.m2;
+                        let colrows = &bsk_ginx[colbase..colbase + sl3];
+                        let mut pairs: [(*const f64, *const f64); SLOTS] =
+                            [(std::ptr::null(), std::ptr::null()); SLOTS];
+                        let mut tcur = 0usize;
+                        let tend = sl3;
+                        let mut tsink = 0.0f64;
+                        for j in 0..SLOTS {
+                            // own component's three products first, then spread
+                            let src = (t + j / 3) % KP1;
+                            let pidx = j % 3;
+                            let f = src * 3 + pidx;
+                            while shared.spec_gen[par][f].load(Ordering::Acquire) != step {
+                                if tcur < tend {
+                                    tsink += *colrows.get_unchecked(tcur);
+                                    tcur += 16;
+                                } else {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            let sp = shared.specs.add((par * SLOTS + f) * shared.m2) as *const f64;
+                            if src != t {
+                                let mut so = 0usize;
+                                while so < shared.m2 {
+                                    tsink += *sp.add(so);
+                                    so += 16;
+                                }
+                            }
+                            pairs[j] = (sp, colrows.as_ptr().add((pidx * KP1 + src) * shared.m2));
+                            // fire incrementally: own trio first, then per-trio
+                            if j == 2 {
+                                fft::fma7_set(&mut acc_col, &pairs[..3], true);
+                            } else if j >= 5 && j % 3 == 2 && j < SLOTS - 1 {
+                                fft::fma7_set(&mut acc_col, &pairs[j - 2..j + 1], false);
+                            }
+                        }
+                        std::hint::black_box(tsink);
+                        fft::fma7_set(&mut acc_col, &pairs[15..], false);
+                        // ---- one summed inverse into my component ----
+                        let comp = std::slice::from_raw_parts_mut(shared.acc_comps[t], shared.comp_len);
+                        my_fft.inverse_add_into(&acc_col, comp);
+                        // ---- sign off the fifteen slots I did not produce ----
+                        for f in 0..SLOTS {
+                            if f / 3 == t {
+                                continue;
+                            }
+                            shared.consumed[par][f].fetch_add(1, Ordering::Release);
+                        }
+                    }
+                }
+                shared.comp_done[t].store(1, Ordering::Release);
+                ginx_tail(shared, ksk_a, t);
+            };
+            for t in 1..6 {
+                scope.spawn(move || worker(t));
+            }
+            worker(0);
+        });
+
+        // body read-out + partial reduction + widen
+        let b16_body = torus_u16(acc.comp(p.k)[0]);
+        let mut ab = vec![0u16; n8 + 1];
+        for w in 0..6usize {
+            let part = &ab_partials[w * (n8 + 1)..(w + 1) * (n8 + 1)];
+            for (dst, &x) in ab.iter_mut().zip(part) {
+                *dst = dst.wrapping_add(x);
+            }
+        }
+        let b = ((b16_body.wrapping_add(ab[n8]) as u64) << 48) as u64;
+        let mut a = vec![0u64; p.n];
+        for (dst, &x) in a.iter_mut().zip(&ab[..p.n]) {
+            *dst = (x as u64) << 48;
+        }
+        Lwe { a, b }
+    }
+
+    /// Tail: kn = 5·256 = 1280 coords, ceil-split six ways; ranges may cross
+    /// component boundaries — wait on each component's completion flag.
+    fn ginx_tail(shared: &Shared, ksk_a: &[u16], w: usize) {
+        unsafe {
+            let n = shared.comp_len;
+            let n8 = shared.n8;
+            let kn = 5 * n;
+            let lo = kn * w / 6;
+            let hi = kn * (w + 1) / 6;
+            let ab = std::slice::from_raw_parts_mut(shared.ab_partials.add(w * (n8 + 1)), n8 + 1);
+            let cpb = 16usize;
+            let bstride = cpb * shared.ks_l * n8 + cpb * shared.ks_l;
+            let mut b_par = 0u16;
+            let mut cprev = usize::MAX;
+            for j in lo..hi {
+                let c = j / n;
+                if c != cprev {
+                    while shared.comp_done[c].load(Ordering::Acquire) == 0 {
+                        std::hint::spin_loop();
+                    }
+                    cprev = c;
+                }
+                let m = std::slice::from_raw_parts(shared.acc_comps[c], n);
+                let jj = j - c * n;
+                let aj = if jj == 0 {
+                    torus_u16(m[0])
+                } else {
+                    torus_u16(-m[n - jj])
+                };
+                *shared.a16.add(j) = aj;
+                let v = aj.wrapping_add(GKOFF16);
+                for lev in 0..shared.ks_l {
+                    let (sh, mask_, center, _) = KS_SCHED[lev];
+                    let d = (((v >> (sh - 48)) & mask_ as u16) as i32) - center as i32;
+                    if d == 0 {
+                        continue;
+                    }
+                    let (g, cc) = (j / cpb, j % cpb);
+                    let boff = g * bstride + cpb * shared.ks_l * n8 + 8 * ((cc / 8) * shared.ks_l + lev) + cc % 8;
+                    b_par = b_par.wrapping_sub((d as u16).wrapping_mul(ksk_a[boff]));
+                    let off = g * bstride + (cc * shared.ks_l + lev) * n8;
+                    ks_row_mac16(&mut ab[..n8], &ksk_a[off..off + n8], d as u16);
+                }
+            }
+            ab[n8] = b_par;
+        }
+    }
+}
+
 /// Programmable bootstrap: refresh `ct` (LWE under `s`) while applying `lut`. Returns a
 /// fresh LWE under `s` encrypting `lut[message]`. This is the timed operation.
 pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
@@ -1444,6 +1726,24 @@ pub fn bootstrap(sk: &ServerKey, ct: &Lwe, lut: &Lut) -> Lwe {
             // inverse per worker per step, no rotating column, no helpers.
             let rots: Vec<u16> = ct.a.iter().map(|&x| mod_switch(x, log2_2n) as u16).collect();
             let base_f = (1u64 << p.pbs_baselog) as f64;
+            if native_ginx::ginx_on() {
+                // GINX 2-bit groups: 286 groups; worker w produces the THREE
+                // rotations of its own component (thread-hot), one summed inverse
+                // per column per group — the serial step count halves.
+                let two_n = (2 * n) as u32;
+                let groups = p.n / 2 + (p.n & 1);
+                let mut grots: Vec<[u16; 3]> = Vec::with_capacity(groups);
+                for g in 0..groups {
+                    let r1 = rots[2 * g];
+                    let r2 = if 2 * g + 1 < p.n { rots[2 * g + 1] } else { 0 };
+                    let r12 = ((r1 as u32 + r2 as u32) % two_n) as u16;
+                    grots.push([r1, r2, r12]);
+                }
+                let mut specs = vec![0.0f64; 2 * 18 * 2 * fft.spectrum_len()];
+                return native_ginx::rotate_extract_ks(
+                    p, fft, &sk.fft_pool, &sk.bsk_ginx, &sk.ksk_a, &grots, &mut acc, &mut specs, base_f,
+                );
+            }
             let mut specs = vec![0.0f64; 4 * 6 * 2 * fft.spectrum_len()];
             return native_mt::rotate_extract_ks(
                 p, fft, &sk.fft_pool, &sk.bsk_cols, &sk.ksk_a, &rots, &mut acc, &mut specs, base_f,
