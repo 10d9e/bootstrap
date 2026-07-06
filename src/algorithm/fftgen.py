@@ -785,10 +785,12 @@ def emit_ks_all16(n, levels, coords, blocks):
         for u in range(0, total, 8):
             emit(f"        bacc = i16x8_sub(bacc, i16x8_mul(v128_load(bv{sub}.add({u}) as *const v128), v128_load(ddp.add({sub * total + u}) as *const v128)));")
     emit(f"    }}")
-    emit(f"    let mut b = *ab.add({npad});")
-    for lane in range(8):
-        emit(f"    b = b.wrapping_add(i16x8_extract_lane::<{lane}>(bacc) as u16);")
-    emit(f"    *ab.add({npad}) = b;")
+    # horizontal sum of bacc via a pairwise shuffle tree (3 shuffle+add levels +
+    # one lane extract) instead of eight extract+add pairs
+    emit(f"    let h1 = i16x8_add(bacc, i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7>(bacc, bacc));")
+    emit(f"    let h2 = i16x8_add(h1, i8x16_shuffle::<4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11>(h1, h1));")
+    emit(f"    let h3 = i16x8_add(h2, i8x16_shuffle::<2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13>(h2, h2));")
+    emit(f"    *ab.add({npad}) = (*ab.add({npad})).wrapping_add(i16x8_extract_lane::<0>(h3) as u16);")
     emit("}")
     print("\n".join(lines))
     print()

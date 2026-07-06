@@ -953,9 +953,15 @@ fn key_switch(p: &Params, ksk_a: &[u16], a16: &[u16], b16: u16) -> Lwe {
             let b = (ab[n8] as u64) << 48;
             // widen the full padded width (the pads are zero) and truncate — the
             // scalar tail of the 572-wide variant disappears.
-            let mut a = vec![0u64; n8];
-            // SAFETY: ab has n8 u16; a has n8 u64.
-            unsafe { fft_gen::ks_widen576(ab.as_ptr(), a.as_mut_ptr()) };
+            // the widen kernel overwrites every padded slot — skip the zero-fill
+            let mut a = Vec::with_capacity(n8);
+            #[allow(clippy::uninit_vec)]
+            // SAFETY: set_len before init is sound for u64 (no invalid patterns);
+            // ks_widen576 writes all n8 slots before any read. ab has n8 u16.
+            unsafe {
+                a.set_len(n8);
+                fft_gen::ks_widen576(ab.as_ptr(), a.as_mut_ptr());
+            }
             a.truncate(p.n);
             return Lwe { a, b };
         }
